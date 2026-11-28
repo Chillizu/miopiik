@@ -52,6 +52,7 @@ async function seedLedger(ctx) {
   })
   const itemId = [...engine.state.inbox.keys()][0]
   await engine.addJob({ id: 'J-1', label: '探测命令通道', branchId: branch.id, state: 'running', startedAt: ctx.engine.now(), loopId: 'L-1' })
+  await engine.recordAction({ action: '派发', target: 'O-J-1', result: '探测命令通道', refs: ['J-1', branch.id] })
   await engine.updateJob('J-1', { state: 'failed', endedAt: engine.now(), stopReason: 'start-failed' })
   const draft = await engine.addDraft({ title: '取数通道设计', summary: 'audit 命令装 JSON' })
   await engine.settleDraft(draft.id, { status: 'committed', reason: 'gate:approved' })
@@ -121,7 +122,7 @@ test('auditPage：统一行形状，覆盖账本全部可重建操作', async ()
       'loop.add', 'loop.close', 'loop.drop',
       'branch.fork', 'branch.merge', 'branch.abandon', 'branch.context',
       'job.dispatch', 'job.update',
-      'draft.add', 'draft.settle',
+      'draft.add', 'draft.settle', 'action',
       'inbox.deliver', 'inbox.read', 'inbox.defer',
       'epoch', 'briefing', 'briefing.overnight', 'briefing.hard-break', 'briefing.auto-materials',
       'fold.propose', 'fold.apply',

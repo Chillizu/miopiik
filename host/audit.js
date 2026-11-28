@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import { dayOf } from './loops.js'
 
 /** 参与流水的日志：观测里只取 epoch 与 compaction 折叠（对话原文归主界面，不重复进流水）。 */
-export const AUDIT_LOGS = Object.freeze(['notes', 'loops', 'facts', 'inbox', 'briefings', 'jobs', 'drafts', 'branches', 'folds', 'observations'])
+export const AUDIT_LOGS = Object.freeze(['notes', 'loops', 'facts', 'inbox', 'briefings', 'jobs', 'drafts', 'branches', 'folds', 'observations', 'ink-context'])
 
 /** 单页上限：命令通道的返回文本会进 command/done 事件，不能无限大。 */
 export const AUDIT_PAGE_MAX = 200
@@ -95,6 +95,15 @@ function mapRecord(log, record, index, { sharedScope = false } = {}) {
       const at = record.at ?? 0
       return base(at, record.kind === 'epoch' ? 'epoch' : 'fold.compaction', 'ink', record.text ?? '', [], {
         id: `obs-${record.seq ?? at}`,
+      })
+    }
+    case 'ink-context': {
+      // 只收动作笔记：user/assistant/note/fact 是上下文原料，不是「Ink 做了什么」。
+      if (record.op !== 'entry' || record.entry?.kind !== 'action') return null
+      const entry = record.entry ?? {}
+      const at = record.at ?? entry.at ?? 0
+      return base(at, 'action', 'ink', entry.text ?? '', Array.isArray(entry.refs) ? entry.refs : [], {
+        id: `act-${at}`,
       })
     }
     case 'loops': {

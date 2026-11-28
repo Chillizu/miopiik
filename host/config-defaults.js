@@ -34,6 +34,8 @@ export const DEFAULTS = Object.freeze({
   inkModel: null,
   operatorModel: null,
   conversationCompile: true,
+  proactiveIdle: true,
+  proactiveIdleMs: 30 * 60 * 1000,
 })
 
 /** 设置页暴露的 4 个实时生效字段（DSH settings 服务按 volatile 自动识别）。 */
@@ -205,4 +207,6 @@ export const ORDINARY_DOCS = Object.freeze([
   ['inkHeadMaxChars', 'Ink 折叠头部摘要字符上限', 2000],
   ['operatorStallMs', 'Operator 无进展停滞阈值（毫秒）', 6 * 60 * 1000],
   ['inkModel', 'Ink 后台编译模型（空为跟随会话）', null],
+  ['proactiveIdle', '空闲时是否让 Ink 提议一版草稿（默认开）', true],
+  ['proactiveIdleMs', '空闲多久后提议草稿（毫秒）', 30 * 60 * 1000],
 ])

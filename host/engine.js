@@ -62,7 +62,11 @@ export class Engine {
     this.turn = 0
     const last = store.state.observations[store.state.observations.length - 1]
     this.lastTurnDay = last !== undefined && Number.isFinite(last.day) ? last.day : null
+    const lastUser = [...store.state.observations].reverse().find((entry) => entry.kind === 'user')
+    this.lastUserAt = lastUser?.at ?? null
     this.lastWorkload = null
+    // 空闲提议的去重：同一开环在阈值内只提一次，避免用户离开时刷屏。
+    this.idleProposals = new Map()
   }
 
   get state() {
@@ -93,6 +97,7 @@ export class Engine {
       if (type === 'user/message') {
         // 只收真人提示：goal 轮次、时间上下文、审批等系统注入不是用户说的话。
         if (event.data?.source?.kind !== 'user') return
+        this.lastUserAt = this.now()
         const text = textOf(event.data?.content)
         // 轮次必须在「到达时」取，不能等到写入时再读 this.turn——否则同一批入队的消息会共用最后的轮次。
         const turn = this.turn
@@ -1426,6 +1431,61 @@ export class Engine {
     const active = this.listLoops().filter((loop) => loop.status === 'active')
     if (active.length === 0) parts.push('没有活跃开环在推进')
     return parts.join('；')
+  }
+
+  /** 距上一次真人发言多久；没有真人发言时返回 null。 */
+  idleForMs() {
+    if (this.lastUserAt === null) return null
+    return Math.max(0, this.now() - this.lastUserAt)
+  }
+
+  /**
+   * 空闲时可提议的开环：活跃、没有在跑的任务、不是待派发记账。
+   * 优先半成形意图 / 悬置选项 / 未答之问 / 承诺；同类型按最久没碰的优先。
+   */
+  idleCandidate() {
+    const runningLoops = new Set(
+      [...this.state.jobs.values()]
+        .filter((job) => job.state === 'running' && job.loopId)
+        .map((job) => String(job.loopId)),
+    )
+    const active = this.listLoops().filter((loop) => {
+      if (loop.status !== 'active') return false
+      if (loop.type === 'pending-dispatch') return false
+      if (runningLoops.has(String(loop.id))) return false
+      if (typeof loop.pointer === 'string' && loop.pointer.startsWith('J-')) return false
+      return true
+    })
+    const preferred = active.filter((loop) =>
+      ['forming-intent', 'pending-option', 'unanswered-question', 'promise'].includes(loop.type),
+    )
+    const pool = preferred.length > 0 ? preferred : active
+    return pool.sort((a, b) => (a.lastTouchedAt ?? 0) - (b.lastTouchedAt ?? 0))[0] ?? null
+  }
+
+  /**
+   * 空闲检查（host 定时调用）：只投一条「要不要我先跑一版草稿？」的提议，
+   * 不自动派发、不碰外部。自动派发要等用户明确开启和确认。
+   */
+  async checkIdle() {
+    if (readConfig(this.config, 'proactiveIdle') !== true) return null
+    const idleMs = Number(readConfig(this.config, 'proactiveIdleMs') ?? DEFAULTS.proactiveIdleMs)
+    const idle = this.idleForMs()
+    if (idle === null || !Number.isFinite(idleMs) || idleMs <= 0 || idle < idleMs) return null
+    const candidate = this.idleCandidate()
+    if (candidate === null) return null
+    const last = this.idleProposals.get(candidate.id) ?? 0
+    if (this.now() - last < idleMs) return null
+    this.idleProposals.set(candidate.id, this.now())
+    return this.deliverNote({
+      kind: 'preview',
+      claim: `你离开了一会儿，我看到「${String(candidate.text ?? '').slice(0, 40)}」还悬着`,
+      question: '要不要我先跑一版草稿？',
+      why: 'idle:proposal',
+      refs: [candidate.id],
+      loops: [candidate.id],
+      conf: 'low',
+    })
   }
 
   // ── 鱼骨：分支（SPEC §1.3 / §4.6） ───────────────────────────────────

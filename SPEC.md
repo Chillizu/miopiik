@@ -755,6 +755,6 @@ Mind 的章程合并为九条（`CHARTER`，`host/prompt.js:11-20`；`systemProm
 - **派发**：Mind 发起需 Ink 确认；Ink 自发可直接派。异步路径是 propose → verdict 消息 → confirm。
 - **上下文**：`ink-context` 的流 = user → Mind 最终话 → Ink 动作笔记。head 折叠、tail 追加；动作笔记记「做了什么」，事实卡留在账本。
 - **消息**：`interrupt` / `normal` / `low` 三级；step 边界注入需要 DSH seam。
-- **空闲自主**：用户离开或一段时间无消息时，Ink 可从开环 / 分支挑一件做，完成后给 Mind 发消息问「要不要看」；待实现。
-- **本轮已实现**：`ink-context` 新增 `kind: 'action'`；`engine.recordAction`；派发 / 完成 / 失败 / 折叠替换写动作笔记；单测覆盖。验证：229 项（228 通过 / 1 跳过 / 0 失败）。
-- **未实现**：propose / confirm、Ink 自执行工具面、空闲自主、消息信封、L3 重排、任务板会籍、step seam、流水 / 所见动作视角。
+- **空闲自主**：用户离开或一段时间无消息时，Ink 从最久没碰的活跃开环里挑一条，投「要不要先跑一版草稿？」；**只提议，不自动派发**。自动派发与结果回报待实现。
+- **本轮已实现**：`ink-context` 新增 `kind: 'action'`；`engine.recordAction`；派发 / 完成 / 失败 / 折叠替换写动作笔记；流水出现 `action` 行。空闲提议：30 分钟无真人消息时，从最久没碰的活跃开环里挑一条，投「要不要先跑一版草稿？」；只提议，不自动派发。验证：233 项（232 通过 / 1 跳过 / 0 失败）。
+- **未实现**：propose / confirm、Ink 自执行工具面、空闲自动派发、消息信封、L3 重排、任务板会籍、step seam、所见动作视角。

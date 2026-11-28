@@ -32,6 +32,7 @@ export const inject = ['tools']
 export function apply(ctx, config) {
   const stateRoot = String(config?.stateRoot ?? DEFAULTS.stateRoot)
   const engines = new Map()
+  const idleTimers = new Map()
 
   const warn = (message) => {
     try {
@@ -90,6 +91,12 @@ export function apply(ctx, config) {
         const store = await openStore(join(workspaceRoot, 'sessions', sessionId), sessionId, { workspaceRoot })
         const engine = new Engine({ store, sessionId, config, ctx, warn })
         engines.set(sessionId, engine)
+        // 空闲检查：只投「要不要我先跑一版草稿？」的提议；默认开、30 分钟阈值，读了配置才动。
+        const idleTimer = setInterval(() => {
+          void engine.checkIdle().catch(() => undefined)
+        }, 60_000)
+        if (typeof idleTimer.unref === 'function') idleTimer.unref()
+        idleTimers.set(sessionId, idleTimer)
         // 跨天断点检测（SPEC §5.2）：启动时补一次，L3 当天会提醒承认断点。
         void engine.detectGap().catch(() => undefined)
       } finally {
@@ -119,7 +126,11 @@ export function apply(ctx, config) {
 
   ctx.on('agent/disposed', ({ agent }) => {
     try {
-      engines.delete(String(agent.session.id))
+      const sessionId = String(agent.session.id)
+      const idleTimer = idleTimers.get(sessionId)
+      if (idleTimer !== undefined) clearInterval(idleTimer)
+      idleTimers.delete(sessionId)
+      engines.delete(sessionId)
     } catch {
       // 忽略。
     }

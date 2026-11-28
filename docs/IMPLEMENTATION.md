@@ -2,7 +2,7 @@
 
 > 对照 [SPEC.md](../SPEC.md) 的条款，列出当前实现位置与状态。
 > 状态：`[OK]` 已实现并验证 ｜ `[PARTIAL]` 部分实现 ｜ `[TODO]` 未实现（见 SPEC §11 / §13.8 / §13.14）。
-> 最近复核：2026-11-28（`node --test` 229 项：228 通过 / 1 跳过 / 0 失败）。
+> 最近复核：2026-11-28（`node --test` 233 项：232 通过 / 1 跳过 / 0 失败）。
 
 | SPEC | 实现位置 | 状态 |
 |---|---|---|
@@ -66,7 +66,7 @@
 | §13.12 工具行配色与可见性 | `client.js` tertiary 灰 + 语义图标；鱼骨滚动/行距修复 | `[OK]` 浏览器复核 |
 | §13.13 鱼骨聚簇 | `client.js` FishboneView：一行 = 一轮；Mind 细轨 | `[OK]` 单测 + 实测收益 |
 | §13.14 规格同步 | `SPEC.md` 本文；原始对话取证 + 现状表 | `[OK]` 文档同步，不改设计意图 |
-| §13.15 Ink 定位/上下文（讨论稿） | `docs/INK-ARCHITECTURE.md`；`engine.recordAction` + `ink-context` 的 `kind: 'action'` | `[PARTIAL]` 动作笔记已落；propose/confirm、自执行、空闲自主、消息信封未实现 |
+| §13.15 Ink 定位/上下文（讨论稿） | `docs/INK-ARCHITECTURE.md`；`engine.recordAction` + `kind: 'action'`；`engine.checkIdle` | `[PARTIAL]` 动作笔记 + 空闲提议已落；propose/confirm、自执行、自动派发、消息信封未实现 |
 
 ## 已知限制（2026-11-28）
 
