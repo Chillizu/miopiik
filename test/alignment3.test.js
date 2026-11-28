@@ -156,3 +156,23 @@ test('无人值守判定：本轮没有真人的话就不算', async () => {
     await ctx.cleanup()
   }
 })
+
+test('动作笔记：Ink 做了什么会进它自己的上下文', async () => {
+  const ctx = await fixture()
+  try {
+    await ctx.engine.recordAction({
+      action: '派发',
+      target: 'O-J-1',
+      result: '查竞品',
+      refs: ['J-1', 'B-1'],
+    })
+    await ctx.engine.queue
+    const entry = ctx.engine.state.inkTail.at(-1)
+    assert.equal(entry.kind, 'action', '动作笔记是独立 kind，不是 note/fact')
+    assert.match(entry.text, /派发｜O-J-1｜查竞品/)
+    assert.deepEqual(entry.refs, ['J-1', 'B-1'], '动作要能追溯到 job / branch')
+    assert.match(ctx.engine.inkContext(), /派发｜O-J-1/)
+  } finally {
+    await ctx.cleanup()
+  }
+})

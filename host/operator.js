@@ -195,6 +195,17 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
       stopReason: null,
     })
 
+    try {
+      await engine.recordAction({
+        action: '派发',
+        target: `O-${jobId}`,
+        result: input.goal,
+        refs: branchId === null ? [jobId] : [jobId, branchId],
+      })
+    } catch {
+      /* 动作笔记是增量，失败不影响派发 */
+    }
+
     // 分支上下文切片：Operator 拿到的不是整个对话，是这一段工作需要的前提。
     let branchSlice = null
     if (branchId !== null && typeof engine.branchSlice === 'function') {
@@ -221,6 +232,14 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
       })
     } catch (error) {
       await engine.updateJob(jobId, { state: 'failed', endedAt: Date.now(), stopReason: 'start-failed' })
+      await engine
+        .recordAction({
+          action: '启动失败',
+          target: `O-${jobId}`,
+          result: String(error?.message ?? error),
+          refs: [jobId],
+        })
+        .catch(() => undefined)
       throw error
     }
 
@@ -321,6 +340,14 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
           endedAt: Date.now(),
           stopReason: result?.stopReason ?? null,
         })
+        await engine
+          .recordAction({
+            action: result?.stopReason === 'completed' ? '完成' : '失败',
+            target: `O-${jobId}`,
+            result: String(result?.stopReason ?? 'unknown'),
+            refs: [jobId],
+          })
+          .catch(() => undefined)
         await settleCard(ctx, agent, teamTask, result?.stopReason === 'completed' ? '完成' : `未完成（${result?.stopReason ?? 'unknown'}）`)
         if (draft) {
           // 草稿态：结果留在草稿区，不打扰用户、不进收件箱（SPEC §4.4）。
@@ -346,6 +373,14 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
         childProgress.delete(String(activation.childId))
         try {
           await engine.updateJob(jobId, { state: 'failed', endedAt: Date.now(), stopReason: 'settle-threw' })
+          await engine
+            .recordAction({
+              action: '失败',
+              target: `O-${jobId}`,
+              result: String(error?.message ?? error),
+              refs: [jobId],
+            })
+            .catch(() => undefined)
           const job = { id: jobId, loopId: loop.id, branchId, label: input.goal.slice(0, 40) }
           await engine.deliverNote(
             fallbackPreview(job, `O-${jobId} 失败：${String(error?.message ?? error).slice(0, 80)}`, '要不要重试？'),

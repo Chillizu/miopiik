@@ -746,3 +746,15 @@ Mind 的章程合并为九条（`CHARTER`，`host/prompt.js:11-20`；`systemProm
 **复核证据**：`node --test` 228 项（227 通过 / 1 跳过 / 0 失败，2026-11-28）；分支扁平见 `host/branches.js`；无上下文用量见 `host/engine.js` 的 `conversationRhythm`；无回滚见 `host/operator.js` 守夜注释；M 仍持有宿主编排工具见 `index.js` 的 `initAgent`（根会话只 deny `ink_ask` / `ink_report`）。
 
 这份同步不把 SPEC 变成「已完成清单」；它把 SPEC 变回「可核对的设计 + 诚实的现状」。
+
+### 13.15 Ink 定位与上下文（2026-11-28 讨论稿）
+
+> 本节是讨论稿，不是全部已实现。详细记录见 [docs/INK-ARCHITECTURE.md](docs/INK-ARCHITECTURE.md)。本轮只落地「动作笔记」，其余仍是待办。
+
+- **定位**：Ink = 书记 + 评估者 + 管理者 + 小任务执行者 + Mind 越界监控者。用户仍只跟 Mind 说话；「验证性 / 实际性」这类区分不写入 prompt 或上下文。
+- **派发**：Mind 发起需 Ink 确认；Ink 自发可直接派。异步路径是 propose → verdict 消息 → confirm。
+- **上下文**：`ink-context` 的流 = user → Mind 最终话 → Ink 动作笔记。head 折叠、tail 追加；动作笔记记「做了什么」，事实卡留在账本。
+- **消息**：`interrupt` / `normal` / `low` 三级；step 边界注入需要 DSH seam。
+- **空闲自主**：用户离开或一段时间无消息时，Ink 可从开环 / 分支挑一件做，完成后给 Mind 发消息问「要不要看」；待实现。
+- **本轮已实现**：`ink-context` 新增 `kind: 'action'`；`engine.recordAction`；派发 / 完成 / 失败 / 折叠替换写动作笔记；单测覆盖。验证：229 项（228 通过 / 1 跳过 / 0 失败）。
+- **未实现**：propose / confirm、Ink 自执行工具面、空闲自主、消息信封、L3 重排、任务板会籍、step seam、流水 / 所见动作视角。

@@ -382,6 +382,20 @@ export class Engine {
     await this.enqueue(() => this.appendInkContextNow(clean))
   }
 
+  /**
+   * 动作笔记：Ink 做了什么（派发 / 自执行 / 合并 / 投递 / 监控 / 折叠）。
+   * 与 note 不同：note 是决定/结论，action 是手笔。进它自己的上下文，不进 Mind 的 L3。
+   */
+  async recordAction({ action, target = null, result = null, refs = [] }) {
+    const parts = [String(action ?? '').trim()]
+    if (target !== null && String(target).trim() !== '') parts.push(String(target).trim())
+    if (result !== null && String(result).trim() !== '') parts.push(String(result).trim())
+    const text = parts.filter((part) => part !== '').join('｜')
+    if (text === '') return null
+    await this.appendInkContext({ kind: 'action', text, refs: Array.isArray(refs) ? refs : [] })
+    return text
+  }
+
   /** 事件驱动的折叠：话题结束 / 收工 / 跨天时把尾巴压进头部。容量只是护栏，不是触发器。 */
   async foldInkContext(reason) {
     if (this.state.inkTail.length === 0) return
@@ -1731,6 +1745,12 @@ export class Engine {
     await this.enqueue(() =>
       appendRecord(this.store, 'folds', { op: 'apply-late', foldId: id, appliedSeq, reason, at: this.now() }),
     )
+    await this.recordAction({
+      action: '折叠替换',
+      target: id,
+      result: appliedSeq === null ? `失败：${reason ?? 'unknown'}` : '成功',
+      refs: [id],
+    }).catch(() => undefined)
     // 失败要看得到：投一条 note，它会出现在「流水」里。
     if (appliedSeq === null && reason !== null) {
       try {
