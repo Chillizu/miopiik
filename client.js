@@ -1948,6 +1948,9 @@ window.__ModuleLoader__.load({
       // 最近 8 条 mind 署名行（新者在前）；数据面是 graph.mindEvents 的截窗尾，
       // 推导在 host（SPEC §13.10），这里只做展示，不重复判定。
       const mindRows = (snapshot?.graph?.mindEvents ?? []).slice(-8).reverse()
+      // 「Ink 动作」：从它的上下文尾部筛 action；这是「它做了什么」的可见面，
+      // 不是事实列表。默认展开，最多 8 条，refs 可去流水溯源。
+      const actionRows = (inkContext?.tail ?? []).filter((entry) => entry.kind === 'action').slice(-8).reverse()
       const idButton = (id, open = false) =>
         h(
           'button',
@@ -2009,6 +2012,41 @@ window.__ModuleLoader__.load({
                 )
             : null,
         ),
+        actionRows.length > 0
+          ? h(
+              Section,
+              { title: `${t('ctx.actions')}（${actionRows.length}）` },
+              h('span', { style: styles.meta }, t('ctx.actionsHint')),
+              h(
+                'div',
+                { style: { display: 'flex', flexDirection: 'column', gap: 6, marginTop: 6 } },
+                ...actionRows.map((entry, index) =>
+                  h(
+                    'div',
+                    {
+                      key: `${entry.at ?? index}-${index}`,
+                      'data-miopiik-action-row': '1',
+                      style: {
+                        display: 'flex',
+                        gap: 10,
+                        alignItems: 'baseline',
+                        padding: '7px 10px',
+                        background: C.layer1,
+                        border: `1px solid ${C.border}`,
+                        borderRadius: 6,
+                        fontSize: 12,
+                      },
+                    },
+                    h('span', { style: { flex: 'none', fontSize: 10, color: C.muted, minWidth: 56 } }, t('stream.kind.action')),
+                    h('span', { style: { flex: '1 1 auto', minWidth: 0, wordBreak: 'break-word' } }, entry.text),
+                    (entry.refs ?? []).length === 0
+                      ? null
+                      : h('span', { style: { flex: 'none', fontSize: 10, color: C.muted } }, (entry.refs ?? []).join(',')),
+                  ),
+                ),
+              ),
+            )
+          : null,
         facts.length > 0
           ? h(
               Section,
@@ -3097,6 +3135,8 @@ window.__ModuleLoader__.load({
       'tab.stream': '流水',
       'tab.context': '所见',
       'ctx.l3': '后台所见（L3 原文）',
+      'ctx.actions': 'Ink 动作',
+      'ctx.actionsHint': '它做了什么；refs 可去流水溯源',
       'ctx.l3Expand': '展开原文',
       'ctx.l3Collapse': '收起原文',
       'ctx.l3Hint': 'Mind 每轮看见的后台摘要；点开逐字读原文。',
@@ -3407,6 +3447,8 @@ window.__ModuleLoader__.load({
       'tab.stream': 'Stream',
       'tab.context': 'Seen',
       'ctx.l3': 'What Mind sees (L3 verbatim)',
+      'ctx.actions': 'Ink actions',
+      'ctx.actionsHint': 'What it did; refs trace to the stream',
       'ctx.l3Expand': 'Expand text',
       'ctx.l3Collapse': 'Collapse text',
       'ctx.l3Hint': 'Backstage summary Mind sees each turn; open it for the verbatim text.',

@@ -66,7 +66,7 @@
 | §13.12 工具行配色与可见性 | `client.js` tertiary 灰 + 语义图标；鱼骨滚动/行距修复 | `[OK]` 浏览器复核 |
 | §13.13 鱼骨聚簇 | `client.js` FishboneView：一行 = 一轮；Mind 细轨 | `[OK]` 单测 + 实测收益 |
 | §13.14 规格同步 | `SPEC.md` 本文；原始对话取证 + 现状表 | `[OK]` 文档同步，不改设计意图 |
-| §13.15 Ink 定位/上下文（讨论稿） | `docs/INK-ARCHITECTURE.md`；`engine.recordAction` + `kind: 'action'`；`engine.checkIdle` | `[PARTIAL]` 动作笔记 + 空闲提议已落；propose/confirm、自执行、自动派发、消息信封未实现 |
+| §13.15 Ink 定位/上下文（讨论稿） | `docs/INK-ARCHITECTURE.md`；`engine.recordAction` + `kind: 'action'`；`engine.checkIdle`；流水 action 行 + 所见「Ink 动作」段 | `[PARTIAL]` 动作笔记 + 空闲提议 + 动作视角已落；propose/confirm、自执行、自动派发、消息信封未实现 |
 
 ## 已知限制（2026-11-28）
 
