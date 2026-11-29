@@ -38,7 +38,7 @@ test('分支是鱼骨的肋骨：L3 列出「有哪些分支」，带任务计�
     await ctx.engine.addJob({ id: 'J-2', label: '看差异', branchId: branch.id, state: 'running' })
 
     const l3 = ctx.engine.l3Text()
-    assert.match(l3, /鱼骨分支：/)
+    assert.match(l3, /\[简报\]/)
     assert.match(l3, /B-1 定位验证：确认假设是否成立（2 个任务（1 完成 \/ 1 在跑）/)
   } finally {
     await ctx.cleanup()

@@ -5,11 +5,11 @@
 | 项 | miopiik-dsh (Agent) |
 |---|---|
 | 包类型 | 独立可安装的 DSH 插件包（host 侧 + web 客户端） |
-| 当前版本 | 0.2.0（正式版） |
+| 当前版本 | 0.3.0（正式版） |
 | 依赖另一个包 | 否：不依赖 `miopiik-iui`，可单装或与 IUI 同装 |
 | Tarball 安装 | 支持（`files` 含 `host/` 等全部运行时文件） |
 | 运行中 profile 安装 | 安装后需重启该 profile 的 DSH 进程生效 |
-| 安装命令 | `dsh plugin --profile <name> add miopiik-dsh@0.2.0`，也可使用 tarball 或本地路径 |
+| 安装命令 | `dsh plugin --profile <name> add miopiik-dsh@0.3.0`，也可使用 tarball 或本地路径 |
 | DSH 测试基线 | 0.2.1-rc.5 |
 | Node | >= 23.6 |
 | 平台 | web（DSH Web GUI）；仅 web profile |

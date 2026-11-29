@@ -14,6 +14,7 @@ export function makeBranch(input) {
   const at = input.at ?? Date.now()
   return {
     id: input.id,
+    createdBy: input.createdBy ?? 'mind',
     label: String(input.label ?? '').trim(),
     /** 从主干的哪一轮、哪一句分叉出来的（对话节点指针）。 */
     forkedAtTurn: input.forkedAtTurn ?? null,
@@ -36,6 +37,10 @@ export function makeBranch(input) {
     },
     status: 'open',
     jobs: [],
+    /** Mind 的「值得试什么」意图；只有 agreed=true + 六要素齐全才允许 Ink 后台试做。 */
+    intent: input.intent ?? null,
+    /** Ink 主动提出的只读核验；与用户授权试做分开，不把旧授权续到新方案。 */
+    inspection: input.inspection ?? null,
     createdAt: at,
     updatedAt: at,
     settledAt: null,

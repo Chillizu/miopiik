@@ -6,10 +6,32 @@
  * 守夜只在超时/无产出时投递一条 [阻塞] 预览，不替用户做回滚决定。
  */
 
+import { randomUUID } from 'node:crypto'
+import { resolve as resolvePath } from 'node:path'
+
 import { renderContractPrompt, renderDraftPrompt, validateContract, validateDraft } from './contract.js'
 import { DEFAULTS, readConfig } from './config-defaults.js'
 import { compileResult, fallbackPreview } from './compile.js'
 import { openCard, settleCard } from './taskboard.js'
+
+/**
+ * 同一 Engine 的 job/loop 建账锁：只覆盖「算编号 + addLoop + addJob」，
+ * 建完就放，不等 Operator 的整段执行。直接 ink_dispatch 与 Ink 后台试做共用。
+ */
+const READ_ONLY_ALLOW = Object.freeze(['read'])
+
+const startLocks = new WeakMap()
+function withStartLock(engine, task) {
+  const previous = startLocks.get(engine) ?? Promise.resolve()
+  let release
+  const held = new Promise((resolve) => { release = resolve })
+  const tail = previous.then(() => held)
+  startLocks.set(engine, tail)
+  return previous.then(task).finally(() => {
+    release()
+    if (startLocks.get(engine) === tail) startLocks.delete(engine)
+  })
+}
 
 /**
  * 无进展判定（纯函数，便于测试）：任务仍在跑、观测序号没变、且已超过静默阈值。
@@ -148,7 +170,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
 
   // facts：派发合约依赖的事实卡 id（ink_dispatch.facts，已由调用方校验存在）。
   // 只随 job 记录落账（job.facts，鱼骨线间往来层的推导源 b）；不传就不写这个字段。
-  const start = async ({ agent, engine, input, branchId = null, facts = null }) => {
+  const start = async ({ agent, engine, input, branchId = null, facts = null, mode = null, readOnly = false, readOnlyMaterials = [] }) => {
     const draft = input?.draft === true
     const check = draft ? validateDraft(input) : validateContract(input)
     if (!check.ok) {
@@ -160,39 +182,97 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     }
     const service = subagents()
     if (service === undefined) throw new Error('这个 profile 没有 subagents 服务，无法派发 Operator')
+
+    // 只读核验：启动前预留 childId，并在 agent/created 的同步钩子里装 restrict + guard。
+    // 不能等 startActivation 返回后再装：首条 prompt 已经提交，准备窗口会暴露工具。
+    let reservedChildId = null
+    let removeAgentHook = null
+    let readOnlyInstalled = false
+    let materialPath = null
+    if (readOnly) {
+      if (!Array.isArray(readOnlyMaterials) || readOnlyMaterials.length !== 1) {
+        throw new Error('只读核验必须且只能授权一份材料')
+      }
+      if (typeof ctx?.on !== 'function' || typeof ctx?.get !== 'function') {
+        throw new Error('只读核验需要宿主 agent/created 与工具限制能力')
+      }
+      const base = agent?.cwd ?? agent?.session?.header?.cwd ?? process.cwd()
+      if (typeof engine?.resolveInspectionMaterial !== 'function') {
+        throw new Error('只读核验需要宿主材料授权校验')
+      }
+      materialPath = engine.resolveInspectionMaterial({
+        branchId,
+        material: String(readOnlyMaterials[0]),
+        base,
+      })
+      if (materialPath === null) {
+        throw new Error('只读材料不来自对话明确指定的路径或当前分支交付物，拒绝授权')
+      }
+      reservedChildId = `session-${randomUUID()}`
+      removeAgentHook = ctx.on('agent/created', ({ agent: child }) => {
+        if (child === undefined || String(child.session?.id) !== reservedChildId) return
+        const tools = child.ctx?.tools
+        if (typeof tools?.restrict !== 'function' || typeof tools?.guard !== 'function') return
+        tools.restrict({ allow: [...READ_ONLY_ALLOW] })
+        tools.guard((execution) => {
+          if (!READ_ONLY_ALLOW.includes(String(execution?.name ?? ''))) {
+            return 'read-only inspection: only the authorized read tool is available'
+          }
+          const args = execution?.arguments ?? {}
+          const target = args?.file_path ?? args?.path
+          if (typeof target !== 'string' || target.trim() === '') return 'read-only inspection: no material path'
+          if (resolvePath(String(base), target) !== materialPath) return 'read-only inspection: material outside authorization'
+          return undefined
+        })
+        readOnlyInstalled = true
+      })
+    }
     const provider = providerName()
     if (provider === undefined) throw new Error('没有可用的 subagent provider')
 
     const agentOptions = resolveOperatorModel(input, config)
     assertAllowedOperatorModel({ agentOptions, agent, ctx, services })
-    const jobId = `J-${engine.state.counters.job + 1}`
-    const loop = await engine.addLoop({
-      text: `O-${jobId}：${input.goal}`,
-      type: 'pending-dispatch',
-      pointer: jobId,
-      closureCondition: '结果被接受，或判废',
-    })
-    await engine.addJob({
-      id: jobId,
-      label: input.goal.slice(0, 40),
-      contract: {
-        goal: input.goal,
-        deliverables: input.deliverables,
-        acceptance: input.acceptance,
-        acceptanceSample: input.acceptanceSample,
-        boundary: input.boundary,
-        budget: input.budget,
-      },
-      model: agentOptions ? `${agentOptions.provider}/${agentOptions.model}` : null,
-      loopId: loop.id,
-      branchId,
-      // 依赖事实随任务落账：不传 facts 时记录形状与现状逐字节一致。
-      ...(Array.isArray(facts) ? { facts: facts.map(String) } : {}),
-      childId: null,
-      state: 'running',
-      startedAt: Date.now(),
-      endedAt: null,
-      stopReason: null,
+    const effectiveInput = readOnly
+      ? {
+          ...input,
+          boundary: '宿主只读核验：仅允许读取下面这一份授权材料；禁止写入、修改、提交、浏览器、网络或任何对外动作。',
+          acceptance: '只返回从授权材料读到的观察，并标出行号/位置/原文出处；不要把对话里已有的答案当作验收样例。',
+          acceptanceSample: '观察：……；出处：授权材料第 N 行。',
+        }
+      : input
+    let jobId
+    let loop
+    await withStartLock(engine, async () => {
+      jobId = `J-${engine.state.counters.job + 1}`
+      loop = await engine.addLoop({
+        text: `O-${jobId}：${input.goal}`,
+        type: 'pending-dispatch',
+        pointer: jobId,
+        closureCondition: '结果被接受，或判废',
+      })
+      await engine.addJob({
+        id: jobId,
+        label: input.goal.slice(0, 40),
+        contract: {
+          goal: effectiveInput.goal,
+          deliverables: effectiveInput.deliverables,
+          acceptance: effectiveInput.acceptance,
+          acceptanceSample: effectiveInput.acceptanceSample,
+          boundary: effectiveInput.boundary,
+          budget: effectiveInput.budget,
+        },
+        model: agentOptions ? `${agentOptions.provider}/${agentOptions.model}` : null,
+        loopId: loop.id,
+        branchId,
+        // 依赖事实随任务落账：不传 facts 时记录形状与现状逐字节一致。
+        ...(Array.isArray(facts) ? { facts: facts.map(String) } : {}),
+        ...(mode === null ? {} : { mode }),
+        childId: null,
+        state: 'running',
+        startedAt: Date.now(),
+        endedAt: null,
+        stopReason: null,
+      })
     })
 
     try {
@@ -222,15 +302,23 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
       activation = await service.startActivation({
         provider,
         label: `O-${jobId} ${input.goal.slice(0, 24)}`,
+        ...(reservedChildId === null ? {} : { childId: reservedChildId }),
         request: {
           parent: agent,
           ...(agentOptions !== null ? { agentOptions } : {}),
-          prompt: [{ type: 'text', text: draft ? renderDraftPrompt(input) : renderContractPrompt(input, branchSlice) }],
+          prompt: [{
+            type: 'text',
+            text: (draft ? renderDraftPrompt(effectiveInput) : renderContractPrompt(effectiveInput, branchSlice)) +
+              (readOnly
+                ? `\n\n## 宿主只读核验（以此为准）\n唯一授权材料：${materialPath}\n只能使用 read 工具读取该文件；其它工具、浏览器、网络、写入和提交全部不可用。验收只要求返回观察与出处，不要复述对话里已有的答案。`
+                : ''),
+          }],
         },
         signal: controller.signal,
         delivery: 'caller',
       })
     } catch (error) {
+      if (typeof removeAgentHook === 'function') removeAgentHook()
       await engine.updateJob(jobId, { state: 'failed', endedAt: Date.now(), stopReason: 'start-failed' })
       await engine
         .recordAction({
@@ -243,6 +331,15 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
       throw error
     }
 
+    if (readOnly) {
+      if (typeof removeAgentHook === 'function') removeAgentHook()
+      removeAgentHook = null
+      if (!readOnlyInstalled) {
+        try { await activation.dispose?.() } catch { /* best effort */ }
+        await engine.updateJob(jobId, { state: 'failed', endedAt: Date.now(), stopReason: 'read-only-unavailable' })
+        throw new Error('只读核验未能赶在首条 prompt 前装好子会话工具限制')
+      }
+    }
     await engine.updateJob(jobId, { childId: String(activation.childId) })
     if (branchId !== null) await engine.attachJobToBranch(branchId, jobId)
     childEngines.set(String(activation.childId), engine)
@@ -315,7 +412,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     // 任务板归中间层（Ink）——这里只是把契约交给它开卡。
     const teamTask = await (async () => {
       try {
-        return await openCard(ctx, agent, { jobId, contract: input })
+        return await openCard(ctx, agent, { jobId, contract: effectiveInput })
       } catch (error) {
         warn(`任务板开卡失败（不影响派发）：${String(error?.message ?? error).slice(0, 120)}`)
         return null

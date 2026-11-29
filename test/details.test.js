@@ -278,10 +278,10 @@ test('事实卡不设条数上限，但会算重量并指出疑似重复', async
     assert.ok(added.similar.length > 0, '相似结论应被指出来')
     assert.ok(added.similar[0].score >= 0.6)
 
-    // L3 只有超过 8 条才显示重量，且带疑似重复提示
-    const l3 = engine.l3Text()
-    assert.match(l3, /已定结论：\d+ 条 \/ [\d.]+ KB/)
-    assert.match(l3, /疑似重复/)
+    // 事实不再塞进 L3 文本；sections 保留全量，重量/重复由 Ink 侧统计。
+    const l3 = engine.assembleL3()
+    assert.equal(l3.sections.facts.length, 46)
+    assert.doesNotMatch(l3.text, /已定结论|疑似重复/)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

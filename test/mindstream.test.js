@@ -50,6 +50,7 @@ const MIND_KINDS = new Set([
   'briefing',
   'briefing.overnight',
   'fold.apply',
+  'fold.approve',
   'fold.reject',
 ])
 
@@ -151,7 +152,7 @@ test('mind 事件流：真账本夹具下 Mind 手笔全收，行形状 {id, at,
       ['draft.settle', 'P-1', '了草稿 P-1（committed）'],
       ['briefing', null, '写交接简报（第 20758 天）'],
       ['briefing.overnight', null, '补隔夜更新'],
-      ['fold.apply', 'A-1', '落折叠 A-1'],
+      ['fold.approve', 'A-1', '批准折叠 A-1'],
       ['branch.abandon', 'B-2', '放弃 B-2'],
       ['inbox.star', 'I-1', '标星 I-1'],
       ['inbox.unstar', 'I-1', '取消星标 I-1'],

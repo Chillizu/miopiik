@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { LOOP_TYPES, buildCandidateNote, parseConversationOutput } from '../host/converse.js'
+import { LOOP_TYPES, buildCandidateNote, compileConversation, parseConversationOutput } from '../host/converse.js'
 import { validateNote } from '../host/notes.js'
 import { TIER, tierOf } from '../host/inbox.js'
 
@@ -107,4 +107,139 @@ test('对话编译：解析 closedLoops 并按活跃开环清单过滤', () => {
   const note = buildCandidateNote(parsed)
   assert.deepEqual(validateNote(note), [])
   assert.ok(note.refs.includes('L-1'))
+})
+
+
+test('对话编译：有活跃意图时最多一条带引用的 trial 判断', () => {
+  const intents = [{ branch: 'B-1', label: 'L3 进度条', summary: '值得试一版', agreed: true }]
+  const parsed = parseConversationOutput(
+    '{"claims":[],"loops":[],"trial":{"branch":"B-1","verdict":"try","reason":"用户明确同意，范围小","refs":["U-3"],"contract":{"goal":"小样","deliverables":"原型","acceptance":"能点开","acceptanceSample":"点开有内容","boundary":"不改结构","budget":"10 分钟"}}}',
+    UTT,
+    [],
+    intents,
+  )
+  assert.equal(parsed.trial.branch, 'B-1')
+  assert.equal(parsed.trial.verdict, 'try')
+  assert.deepEqual(parsed.trial.refs, ['U-3'])
+  assert.equal(parsed.trial.contract.goal, '小样')
+})
+
+test('对话编译：trial 指向未知分支、没有引用或没有意图时丢弃', () => {
+  const intents = [{ branch: 'B-1', label: 'L3 进度条', agreed: true }]
+  assert.equal(
+    parseConversationOutput('{"trial":{"branch":"B-9","verdict":"try","refs":["U-1"]}}', UTT, [], intents),
+    null,
+  )
+  assert.equal(
+    parseConversationOutput('{"trial":{"branch":"B-1","verdict":"try","refs":["U-99"]}}', UTT, [], intents),
+    null,
+  )
+  assert.equal(
+    parseConversationOutput('{"trial":{"branch":"B-1","verdict":"try","refs":["U-1"]}}', UTT, [], []),
+    null,
+  )
+})
+
+
+test('compileConversation：同一次推理返回 trial，并限定在活跃意图上', async () => {
+  const output = JSON.stringify({
+    claims: [],
+    loops: [],
+    trial: {
+      branch: 'B-1',
+      verdict: 'try',
+      reason: '用户明确同意试一版',
+      refs: ['U-1'],
+      contract: { goal: '小样', deliverables: '原型', acceptance: '能点开', acceptanceSample: '点开有内容', boundary: '不改结构', budget: '10 分钟' },
+    },
+  })
+  const llm = {
+    async *stream() {
+      yield { type: 'text-delta', text: output }
+    },
+  }
+  const ctx = {
+    get(name) {
+      if (name === 'llm') return llm
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'p', model: 'm' }) }
+      return undefined
+    },
+  }
+  const parsed = await compileConversation({
+    ctx,
+    engine: null,
+    config: {},
+    warn: () => {},
+    utterances: [{ id: 'U-1', role: 'user', text: '那就试试。' }],
+    contextText: '',
+    facts: [],
+    loops: [],
+    intents: [{ branch: 'B-1', label: '小样', summary: '值得试', agreed: true }],
+  })
+  assert.equal(parsed.trial.branch, 'B-1')
+  assert.equal(parsed.trial.verdict, 'try')
+  assert.deepEqual(parsed.trial.refs, ['U-1'])
+})
+
+
+test('对话编译：Ink 只读核验必须有活跃分支、引用和一份材料', () => {
+  const branches = [{ branch: 'B-1', label: '样张' }]
+  const parsed = parseConversationOutput(
+    JSON.stringify({
+      claims: [],
+      loops: [],
+      inspection: {
+        branch: 'B-1',
+        reason: '现有样张能直接回答分界问题',
+        refs: ['U-1'],
+        materials: ['.dsh/tmp/relisten-replay-probe/index.html'],
+        contract: {
+          goal: '核对分界',
+          deliverables: '一句结论',
+          acceptance: '能引用样张',
+          acceptanceSample: '8.4 秒后回 3.2',
+          boundary: '只读',
+          budget: '一分钟',
+        },
+      },
+    }),
+    UTT,
+    [],
+    branches,
+  )
+  assert.equal(parsed.inspection.branch, 'B-1')
+  assert.deepEqual(parsed.inspection.materials, ['.dsh/tmp/relisten-replay-probe/index.html'])
+
+  const noMaterial = parseConversationOutput(
+    JSON.stringify({ claims: [], loops: [], inspection: { branch: 'B-1', refs: ['U-1'], contract: { goal: 'x' } } }),
+    UTT,
+    [],
+    branches,
+  )
+  assert.equal(noMaterial, null)
+})
+
+
+test('对话编译：workBranch 需要明确来源与目标，普通候选不冒充分支', () => {
+  const parsed = parseConversationOutput(
+    JSON.stringify({
+      claims: [],
+      loops: [],
+      workBranch: {
+        label: '多稿切换是否混淆',
+        summary: '多篇草稿来回切换时恢复点会不会串',
+        premise: '用户在讨论多稿切换',
+        quotes: ['多篇草稿切换也许值得以后单独看看'],
+        refs: ['U-1'],
+      },
+    }),
+    UTT,
+  )
+  assert.equal(parsed.workBranch.label, '多稿切换是否混淆')
+  assert.deepEqual(parsed.workBranch.refs, ['U-1'])
+  const missingRefs = parseConversationOutput(
+    JSON.stringify({ claims: [], loops: [], workBranch: { label: '空想法', quotes: [] } }),
+    UTT,
+  )
+  assert.equal(missingRefs, null)
 })

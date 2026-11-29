@@ -2,13 +2,13 @@
 
 <img src="icon.svg" width="96" alt="MiOpIIk icon">
 
-**0.2.0 正式版** | [English](README.md) | 简体中文
+**0.3.0 正式版** | [English](README.md) | 简体中文
 
 `MiOpIIk` = `Mi`(nd) + `Op`(erator) + `IIk`(ink)。
 
 `miopiik-dsh` 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）的 host 侧插件。它把 DSH Web 会话组织为三层结构：前台对话主干（`Mind`）、中间层账本与编译器（`Ink`）、后台执行层（`Operator`）。插件提供系统章程、受限工具面、append-only JSONL 账本、后台派发与界面 projection。
 
-**0.2.0** 重做了鱼骨、所见和流水三个视图，用于查看分支走向、核对 Mind 实际收到的上下文，以及回查会话账本。可通过 [npm](https://www.npmjs.com/package/miopiik-dsh/v/0.2.0)、[GitHub Releases](https://github.com/Chillizu/miopiik/releases/tag/miopiik-agent-v0.2.0) 或 [DSH「发现」](#从-dsh发现页安装)安装。
+**0.3.0** 让 Ink 从对话中组织工作分支、派发限定范围的只读核对并回收结果，Mind 可以继续和用户讨论。鱼骨、所见和流水展示分支、上下文与任务结果。可通过 [npm](https://www.npmjs.com/package/miopiik-dsh/v/0.3.0)、[GitHub Releases](https://github.com/Chillizu/miopiik/releases/tag/miopiik-agent-v0.3.0) 或 [DSH「发现」](#从-dsh发现页安装)安装。
 
 ## 它是什么
 
@@ -33,7 +33,7 @@ MiOpIIk 将对话、记账与执行拆为三层，并把面向用户的发言权
 | | MiOpIIk Agent（`miopiik-dsh`） | MiOpIIk IUI（`miopiik-iui`） |
 |---|---|---|
 | 定位 | host 侧 agent：Mind / Ink / Operator | 纯表现层 |
-| 当前版本 | 0.2.0（正式版） | [最新正式版](https://github.com/Chillizu/miopiik-iui/releases/latest) |
+| 当前版本 | 0.3.0（正式版） | [最新正式版](https://github.com/Chillizu/miopiik-iui/releases/latest) |
 | 仓库 | https://github.com/Chillizu/miopiik | https://github.com/Chillizu/miopiik-iui |
 | 依赖另一个插件 | 否 | 否 |
 | 可单独安装 | 是 | 是 |
@@ -236,23 +236,23 @@ Ink 将结果编译为收件箱预览；Mind 用 `ink_inbox {"action": "open", "
 ### 从 npm 安装（推荐）
 
 ```sh
-dsh plugin --profile <profile> add miopiik-dsh@0.2.0
+dsh plugin --profile <profile> add miopiik-dsh@0.3.0
 ```
 
 安装后重启提供该 profile 的 DSH 进程。
 
 ### 从 GitHub Release 安装
 
-1. 下载 `miopiik-dsh-0.2.0.tgz` 与 `SHA256SUMS.txt`。[GitHub Release](https://github.com/Chillizu/miopiik/releases/tag/miopiik-agent-v0.2.0)
+1. 下载 `miopiik-dsh-0.3.0.tgz` 与 `SHA256SUMS.txt`。[GitHub Release](https://github.com/Chillizu/miopiik/releases/tag/miopiik-agent-v0.3.0)
 2. 在下载目录执行 `sha256sum -c SHA256SUMS.txt` 校验。
-3. 执行 `dsh plugin --profile <profile> add ./miopiik-dsh-0.2.0.tgz` 安装到目标 profile。
+3. 执行 `dsh plugin --profile <profile> add ./miopiik-dsh-0.3.0.tgz` 安装到目标 profile。
 4. 重启提供该 profile 的 DSH 进程以加载 host 插件。
 
 ### 从 DSH「发现」页安装
 
 1. 在 DSH Web 打开「插件 → 实验性插件」，启用「自定义插件索引」。
 2. 打开「发现 → 添加索引源」，粘贴 [MiOpIIk 索引地址](https://raw.githubusercontent.com/Chillizu/miopiik-iui/main/dsh-index.json)。
-3. 选择 npm 来源的 **MiOpIIk Agent** `0.2.0`。
+3. 选择 npm 来源的 **MiOpIIk Agent** `0.3.0`。
 4. 确认安装，然后重启目标 profile 的 DSH 进程。
 
 ### 从本地 checkout 安装
@@ -262,9 +262,9 @@ dsh plugin --profile <profile> add miopiik-dsh@0.2.0
 ```sh
 git clone https://github.com/Chillizu/miopiik.git
 cd miopiik
-git checkout miopiik-agent-v0.2.0
+git checkout miopiik-agent-v0.3.0
 npm pack
-dsh plugin --profile <profile> add ./miopiik-dsh-0.2.0.tgz
+dsh plugin --profile <profile> add ./miopiik-dsh-0.3.0.tgz
 ```
 
 `npm pack` 仅在本地生成 tarball。
@@ -291,7 +291,7 @@ node tools/install-plugin.mjs --profile web --execute --allow-running-profile
 ### 回滚
 
 1. `dsh plugin --profile <profile> remove miopiik-dsh`
-2. 从 [0.1.2 的发布页](https://github.com/Chillizu/miopiik/releases/tag/miopiik-agent-v0.1.2)下载 tarball，执行 `dsh plugin --profile <profile> add ./miopiik-dsh-0.1.2.tgz`。
+2. 从 [0.2.0 的发布页](https://github.com/Chillizu/miopiik/releases/tag/miopiik-agent-v0.2.0)下载 tarball，执行 `dsh plugin --profile <profile> add ./miopiik-dsh-0.2.0.tgz`。
 3. 重启该 profile 的 DSH 进程。
 
 会话账本存放在工作区 `.dsh/miopiik/` 下，卸载、升级或回滚均不会修改账本文件。

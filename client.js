@@ -1983,6 +1983,18 @@ window.__ModuleLoader__.load({
               l3Open ? t('ctx.l3Collapse') : t('ctx.l3Expand'),
             ),
             h('span', { style: styles.meta }, l3.generatedAt ? new Date(l3.generatedAt).toLocaleString() : ''),
+            h(
+              'span',
+              { style: styles.meta, 'data-miopiik-l3-source': l3.source ?? 'current' },
+              l3.source === 'host-landed'
+                ? t('ctx.l3SourceHost')
+                : l3.source === 'host-cleared'
+                  ? t('ctx.l3SourceCleared')
+                  : l3.source === 'provider-evaluated'
+                    ? t('ctx.l3SourceEvaluated')
+                    : t('ctx.l3SourceCurrent'),
+              l3.lagging ? ` ${t('ctx.l3Lagging')}` : '',
+            ),
             l3Open ? null : h('span', { style: { fontSize: 11.5, color: C.muted } }, t('ctx.l3Hint')),
           ),
           l3Open
@@ -3135,6 +3147,11 @@ window.__ModuleLoader__.load({
       'tab.stream': '流水',
       'tab.context': '所见',
       'ctx.l3': '后台所见（L3 原文）',
+      'ctx.l3SourceHost': '宿主已注入',
+      'ctx.l3SourceEvaluated': '最近求值（未证明已注入）',
+      'ctx.l3SourceCleared': '宿主已清空',
+      'ctx.l3SourceCurrent': '当前后台状态',
+      'ctx.l3Lagging': '· 滞后',
       'ctx.actions': 'Ink 动作',
       'ctx.actionsHint': '它做了什么；refs 可去流水溯源',
       'ctx.l3Expand': '展开原文',
@@ -3447,6 +3464,11 @@ window.__ModuleLoader__.load({
       'tab.stream': 'Stream',
       'tab.context': 'Seen',
       'ctx.l3': 'What Mind sees (L3 verbatim)',
+      'ctx.l3SourceHost': 'landed by host',
+      'ctx.l3SourceEvaluated': 'last evaluated (not proven injected)',
+      'ctx.l3SourceCleared': 'cleared by host',
+      'ctx.l3SourceCurrent': 'current backend state',
+      'ctx.l3Lagging': '· lagging',
       'ctx.actions': 'Ink actions',
       'ctx.actionsHint': 'What it did; refs trace to the stream',
       'ctx.l3Expand': 'Expand text',

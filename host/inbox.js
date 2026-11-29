@@ -3,7 +3,7 @@
  *
  * 分层视图（不是加权公式）：T0 阻塞 / T1 命中活跃开环 / T2 新结论 / T3 其余。
  * 硬规则：每条预览必须带开环指针（指不上降 T3）；同一开环最多一条待读（后来的合并更新）；
- * epoch 不匹配标 stale 降一级；每轮最多 3 条完整预览 + 一行计数。
+ * epoch 不匹配标 stale 降一级；预览按字符预算选择。
  * 默认视图不是硬管：调用方可以要全量。
  */
 
@@ -83,10 +83,9 @@ export function mergeByLoop(items) {
  * 组装这一轮 Mind 看到的视图。
  * @returns {{ previews: Array, hiddenCount: number, byTier: Record<string, number> }}
  */
-export function selectView(items, { currentEpoch, activeLoopIds, budget = PREVIEW_CHAR_BUDGET, all = false }) {
-  const live = items.filter((item) => item.status !== 'superseded')
-  const pending = live
-    .filter((item) => PENDING_STATUSES.includes(item.status))
+export function selectView(items, { currentEpoch, activeLoopIds, budget = PREVIEW_CHAR_BUDGET, all = false, includeDeferred = all }) {
+  const pending = items
+    .filter((item) => item.status === 'unread' || (includeDeferred && item.status === 'deferred'))
     .map((item) => ({ item, tier: tierOf(item, { currentEpoch, activeLoopIds }) }))
     .sort((a, b) => {
       if (a.tier !== b.tier) return a.tier - b.tier

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { fallbackPreview, parseCompileOutput } from '../host/compile.js'
+import { compileResult, fallbackPreview, parseCompileOutput } from '../host/compile.js'
 import { tierOf } from '../host/inbox.js'
 
 test('编译输出：容忍代码围栏与前后废话', () => {
@@ -48,7 +48,7 @@ test('降级预览：带原文指针与开环指针，让 Mind 自己判断', ()
   assert.equal(note.conf, 'low')
 })
 
-test('分支上的任务：编译出的预览带分支指针（落在 T1，而不是掉进 T3）', () => {
+test('分支上的任务：降级预览带分支指针（落在 T1，而不是掉进 T3）', () => {
   const note = fallbackPreview(
     { id: 'J-6', loopId: 'L-10', branchId: 'B-2', contract: { goal: '复述分支前提' } },
     '「复述分支前提」有结果了',
@@ -60,8 +60,38 @@ test('分支上的任务：编译出的预览带分支指针（落在 T1，而�
   assert.equal(tierOf(item, { currentEpoch: 0, activeLoopIds: new Set() }), 1)
 })
 
+test('成功编译保留任务分支，只有能核对的旧话才进纠错预览', async () => {
+  const statementFromLedger = '加一个统一叫书签的入口。'
+  let statement = statementFromLedger
+  const llm = {
+    async *stream() {
+      yield { type: 'text-delta', text: JSON.stringify({
+        kind: 'absorb', claim: '两种书签用途不同', contradicts: true,
+        contradictStatement: statement, contradictsUtterance: 'U-12',
+      }) }
+    },
+  }
+  const input = {
+    ctx: { get: (name) => (name === 'llm' ? llm : undefined) },
+    engine: { relevantUtterances: () => [{ id: 'U-12', text: statementFromLedger }] },
+    job: { id: 'J-9', loopId: 'L-9', branchId: 'B-2', label: '检查书签的两种用途' },
+    resultText: '稍后再读是列表状态，书签是正文位置。',
+    config: { inkModel: { provider: 'p', model: 'm' } },
+  }
+  const correction = await compileResult(input)
+  assert.equal(correction.kind, 'preview')
+  assert.equal(correction.branch, 'B-2')
+  assert.deepEqual(correction.refs, ['J-9', 'U-12'])
+  assert.deepEqual(correction.contradiction, { utteranceId: 'U-12', statement })
+
+  statement = '账本没有这句话。'
+  const unverified = await compileResult(input)
+  assert.equal(unverified.kind, 'absorb')
+  assert.equal(unverified.branch, 'B-2')
+  assert.deepEqual(unverified.refs, ['J-9'])
+})
+
 test('编译失败可审计：降级时 why 里写明失败原因，不静默', async () => {
-  const { compileResult } = await import('../host/compile.js')
   const llm = {
     async *stream() {
       yield { type: 'text-delta', text: '这不是 JSON，只是一段解说' }

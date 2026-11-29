@@ -79,7 +79,7 @@ test('开工时星标被带上来（L3 里出现）', async () => {
     await ctx.engine.saveBriefing({ progress: '推进了一件事', next: '明天接着看' })
     ctx.advance(DAY)
     const text = ctx.engine.l3Text()
-    assert.match(text, /星标（跨天带上来）：1 条/)
+    assert.match(text, /\[历史\] 星标 1 条/)
     assert.match(text, /这件事值得回来看/)
   } finally {
     await ctx.cleanup()

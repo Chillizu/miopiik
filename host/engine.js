@@ -10,6 +10,9 @@
  * 不做叙事、不编写答案、不向对话写内容。
  */
 
+import { realpathSync } from 'node:fs'
+import { resolve as resolvePath, sep } from 'node:path'
+
 import { DORMANT_AFTER_DAYS, FOLDED_AFTER_DAYS, LOOP_TYPES, activeLoops, ageLoops, asQuestion, dayOf, makeLoop, overflowToDormant } from './loops.js'
 import { makeItem, selectView } from './inbox.js'
 import { makeNote, validateNote } from './notes.js'
@@ -19,6 +22,7 @@ import { buildArchive, makeProposal, settlementDraft, verifyProposal } from './f
 import { DEFAULTS, readConfig } from './config-defaults.js'
 import { gcDetails, putDetail, readDetail, searchIndex, extractEntities } from './details.js'
 import { describeBranches, makeBranch, renderBranchSlice } from './branches.js'
+import { validateContract } from './contract.js'
 import { appendRecord, appendSharedFact, applyRecord, readSharedFactsSince } from './store.js'
 import { buildCandidateNote, compileConversation } from './converse.js'
 import { auditPage as pageAuditRows, collectAuditRows, collectMindRows } from './audit.js'
@@ -34,7 +38,8 @@ export function lossless(value) {
 
 export const INK_TOOL_NAMES = Object.freeze(['ink_status', 'ink_loops', 'ink_facts', 'ink_inbox', 'ink_dispatch', 'ink_commit', 'ink_brief', 'ink_epoch', 'ink_draft', 'ink_branch', 'ink_fold', 'ink_recall'])
 
-const MAX_L3_LINES = 20
+const MAX_L3_LINES = 12
+const L3_BRIEF_CHARS = 400
 
 /** 从内容块里取纯文本（观测只收真人提示与助手最终消息，不碰思维链）。 */
 export function textOf(content) {
@@ -47,14 +52,17 @@ export function textOf(content) {
 }
 
 export class Engine {
-  constructor({ store, sessionId, now = () => Date.now(), config = null, ctx = null, warn = null }) {
+  constructor({ store, sessionId, now = () => Date.now(), config = null, ctx = null, warn = null, modelHint = null }) {
     this.store = store
     this.shared = store.shared ?? null
     this.config = config ?? {}
     this.ctx = ctx
     this.warn = warn
+    this.modelHint = modelHint
     this._queueDepth = 0
     this._conversationPassBusy = false
+    // 忙时后来的回合不能丢：记下最后一条，当前 pass 结束后补跑。
+    this._conversationPassPending = null
     this.stateDir = store.dir
     this.sessionId = sessionId
     this.now = now
@@ -65,6 +73,18 @@ export class Engine {
     const lastUser = [...store.state.observations].reverse().find((entry) => entry.kind === 'user')
     this.lastUserAt = lastUser?.at ?? null
     this.lastWorkload = null
+    // L3 预装配快照：上一轮结束时装好；下一轮用户消息优先用它，半轮~一轮延迟可接受。
+    this.l3Prepared = null
+    // provider 最近求值的一版（l3Text 被调用，不代表模型已收到）。
+    this.l3Injected = null
+    // Ink 判定落账后的回调（host 注入；用来在 compile 完成后触发试做派发）。
+    this.onTrialVerdict = null
+    // Ink 主动只读核验落账后的回调（host 注入；可复用同一派发调度）。
+    this.onInspection = null
+    // 宿主真正落地的 runtime-context 快照（source.kind=runtime-context + source.sections）。
+    this.l3Landed = null
+    // 最新宿主快照若没有 miopiik:l3 区块，说明 L3 被清空；不能再回退到旧的 provider 版本。
+    this.l3LandedCleared = false
     // 空闲提议的去重：同一开环在阈值内只提一次，避免用户离开时刷屏。
     this.idleProposals = new Map()
   }
@@ -95,13 +115,34 @@ export class Engine {
     try {
       const type = event?.type
       if (type === 'user/message') {
+        // 宿主实际落地的 runtime-context：只有这里能证明模型收到了哪一版 L3。
+        if (event.data?.source?.kind === 'runtime-context') {
+          const sections = Array.isArray(event.data.source.sections) ? event.data.source.sections : []
+          const l3 = sections.find((section) => section?.name === 'miopiik:l3')
+          if (l3 !== undefined && typeof l3.text === 'string') {
+            this.l3Landed = {
+              text: l3.text,
+              at: this.now(),
+              seq: event.seq ?? event.data?.seq ?? null,
+            }
+            this.l3LandedCleared = false
+          } else {
+            // 最新完整快照没有 L3 区块：L3 已被清空，不能继续显示前一次文字。
+            this.l3Landed = null
+            this.l3LandedCleared = true
+          }
+          return
+        }
         // 只收真人提示：goal 轮次、时间上下文、审批等系统注入不是用户说的话。
         if (event.data?.source?.kind !== 'user') return
         this.lastUserAt = this.now()
         const text = textOf(event.data?.content)
         // 轮次必须在「到达时」取，不能等到写入时再读 this.turn——否则同一批入队的消息会共用最后的轮次。
         const turn = this.turn
-        if (text !== '') this.enqueue(() => this.recordObservation('user', text, turn))
+        if (text !== '') {
+          this.enqueue(() => this.recordObservation('user', text, turn))
+          void this.resolvePendingOperatorQuestion(text)
+        }
       } else if (type === 'assistant/message') {
         const text = textOf(event.data?.message?.content)
         const turn = event.data?.turn ?? this.turn
@@ -155,7 +196,7 @@ export class Engine {
         await this.appendInkContextNow({ at: nowAt, kind: 'user', text: mine.text, refs: [`U-${mine.seq}`] })
       }
       if (theirs !== undefined) {
-        await this.appendInkContextNow({ at: nowAt, kind: 'assistant', text: theirs.text, refs: [] })
+        await this.appendInkContextNow({ at: nowAt, kind: 'assistant', text: theirs.text, refs: [`U-${theirs.seq}`] })
       }
     } catch {
       // 中间层上下文是增量，失败不影响回合结束
@@ -216,6 +257,8 @@ export class Engine {
     }
 
     await this.recordObservation('turn-end', '', turn)
+    // 回合结束后预装配下一轮 L3；用户下一句如果很快到，先用这份完成的版本。
+    this.prepareL3()
   }
 
   /** 同一条开环只投递一次预览；投递内容以问题结尾（SPEC §3.3）。 */
@@ -452,13 +495,82 @@ export class Engine {
    * 低置信闸门：模型自标 conf:"low" 的结论不静默落账，逐条投收件箱给用户过目（note 留痕
    * why: compile:low-confidence）；未标注与 mid/high 的结论照旧静默落账，行为零变化。
    */
+  /** Ink 主动只读核验：挂到分支，不占用用户的试做授权。 */
+  async applyInspection(inspection) {
+    const branch = this.state.branches.get(inspection?.branch)
+    if (branch === undefined || branch.status !== 'open') return null
+    await this.enqueue(() =>
+      appendRecord(this.store, 'branches', {
+        op: 'inspection',
+        branchId: branch.id,
+        inspection: {
+          reason: inspection.reason ?? '',
+          refs: Array.isArray(inspection.refs) ? inspection.refs : [],
+          materials: Array.isArray(inspection.materials) ? inspection.materials.slice(0, 1) : [],
+          contract: inspection.contract ?? null,
+          at: this.now(),
+        },
+        at: this.now(),
+      }),
+    )
+    const updated = this.state.branches.get(branch.id)
+    if (typeof this.onInspection === 'function') {
+      try {
+        this.onInspection(updated)
+      } catch {
+        /* 回调失败不改变判定 */
+      }
+    }
+    return updated
+  }
+
+  /** Ink 对活跃意图的明确判断；最多一条，挂到分支上，不发新的通知。 */
+  async applyTrialVerdict(trial) {
+    const branch = this.state.branches.get(trial?.branch)
+    if (branch === undefined || branch.status !== 'open') return null
+    await this.enqueue(() =>
+      appendRecord(this.store, 'branches', {
+        op: 'verdict',
+        branchId: branch.id,
+        verdict: {
+          verdict: trial.verdict,
+          reason: trial.reason ?? '',
+          refs: Array.isArray(trial.refs) ? trial.refs : [],
+          contract: trial.contract ?? null,
+          at: this.now(),
+        },
+        at: this.now(),
+      }),
+    )
+    const updated = this.state.branches.get(branch.id)
+    if (trial.verdict === 'try' && typeof this.onTrialVerdict === 'function') {
+      try {
+        this.onTrialVerdict(updated)
+      } catch {
+        /* 回调失败不改变判定 */
+      }
+    }
+    return updated
+  }
+
   async applyConversationCompile(parsed) {
     if (parsed === null || typeof parsed !== 'object') return null
+    if (parsed.trial !== null && typeof parsed.trial === 'object') {
+      await this.applyTrialVerdict(parsed.trial)
+    }
+    if (parsed.inspection !== null && typeof parsed.inspection === 'object') {
+      await this.applyInspection(parsed.inspection)
+    }
+    if (parsed.workBranch !== null && typeof parsed.workBranch === 'object') {
+      await this.createBranchFromCompile(parsed.workBranch)
+    }
     // 低置信闸门只作用于 claims：拿不准的结论改投收件箱，一条都不静默结算；loops / closedLoops 路径不变。
     const gated = []
     const settled = []
+    const deferred = []
     for (const entry of parsed.claims ?? []) {
-      if (entry?.conf === 'low') gated.push(entry)
+      if (entry?.status === 'suggestion' || entry?.status === 'pending') deferred.push(entry)
+      else if (entry?.conf === 'low') gated.push(entry)
       else settled.push(entry)
     }
     let lastPreview = null
@@ -490,6 +602,18 @@ export class Engine {
         scope: 'session',
       })
     }
+    for (const entry of deferred) {
+      const text = String(entry.claim ?? '').trim()
+      if (text === '') continue
+      const active = this.listLoops().filter((loop) => loop.status === 'active')
+      if (active.some((existing) => similarity(text, existing.text) >= 0.6)) continue
+      await this.addLoop({
+        text,
+        type: entry.status === 'pending' ? 'pending-option' : 'forming-intent',
+        pointer: Array.isArray(entry.refs) && entry.refs.length > 0 ? entry.refs[0] : null,
+        closureCondition: '用户明确表态后再落为已定结论或执行',
+      })
+    }
     for (const entry of parsed.loops ?? []) {
       const active = this.listLoops().filter((loop) => loop.status === 'active')
       const duplicate = active.some((existing) => similarity(entry.text, existing.text) >= 0.6)
@@ -511,6 +635,9 @@ export class Engine {
     const hasSettled =
       settled.length > 0 || (Array.isArray(parsed.loops) ? parsed.loops.length : 0) > 0 || (Array.isArray(parsed.closedLoops) ? parsed.closedLoops.length : 0) > 0
     if (!hasSettled && gated.length > 0) return lastPreview
+    if (!hasSettled && parsed.trial !== null && typeof parsed.trial === 'object') return null
+    if (!hasSettled && parsed.inspection !== null && typeof parsed.inspection === 'object') return null
+    if (!hasSettled && parsed.workBranch !== null && typeof parsed.workBranch === 'object') return null
     const candidate = buildCandidateNote({ ...parsed, claims: settled })
     return this.deliverNote({
       ...candidate,
@@ -533,13 +660,20 @@ export class Engine {
    * 模型自标 conf:"low" 的结论走低置信闸门，投收件箱给用户过目。
    * 硬约束：没有可引用的原话不跑；失败静默（候选是增量，不打扰）。
    */
-  scheduleConversationPass(turn) {
-    if (this.ctx === null || readConfig(this.config, 'conversationCompile') === false) return
-    if (this._conversationPassBusy === true) return
-    const utterances = this.state.inkTail
+  /** 构造一次编译输入：优先 inkTail；tail 已被折叠清空时从 observations 按账本补读。 */
+  buildConversationPassInput(turn) {
+    if (this.ctx === null || readConfig(this.config, 'conversationCompile') === false) return null
+    let utterances = this.state.inkTail
       .filter((entry) => /^U-\d+$/u.test(String(entry.refs?.[0] ?? '')))
       .map((entry) => ({ id: entry.refs[0], role: entry.kind, text: entry.text }))
-    if (utterances.length === 0) return
+    if (!utterances.some((entry) => entry.role === 'user')) {
+      // 收工/容量折叠后可能只剩新追加的助手话语；补回用户原话。
+      utterances = this.state.observations
+        .filter((entry) => entry.kind === 'user' || entry.kind === 'assistant')
+        .slice(-8)
+        .map((entry) => ({ id: `U-${entry.seq}`, role: entry.kind, text: String(entry.text ?? '') }))
+    }
+    if (utterances.length === 0) return null
     const facts = this.listFacts()
       .filter((fact) => fact.stale !== true)
       .slice(-12)
@@ -548,31 +682,99 @@ export class Engine {
       .filter((loop) => loop.status === 'active')
       .slice(0, 12)
       .map((loop) => ({ id: loop.id, text: loop.text }))
-    const contextText = this.inkContext()
-    const onSkip = (reason) => this.debugRecord('conversation-compile', reason)
+    const activeBranches = this.listBranches()
+      .filter((branch) => branch.status === 'open')
+      .map((branch) => ({
+        branch: branch.id,
+        label: branch.label,
+        summary: branch.summary,
+        intent: branch.intent ?? null,
+        inspection: branch.inspection ?? null,
+        agreed: branch.intent?.agreed === true,
+        premise: branch.context?.premise ?? '',
+        quotes: Array.isArray(branch.context?.quotes) ? branch.context.quotes.slice(-4) : [],
+      }))
+    const intents = activeBranches.filter((branch) => branch.intent !== null && branch.intent !== undefined)
+    const latestUser = [...this.state.observations].reverse().find((entry) => entry.kind === 'user')
+    const history = this.relevantHistory(latestUser?.text ?? '', { limit: 8 })
+    return {
+      turn,
+      utterances,
+      history,
+      contextText: this.inkContext(),
+      facts,
+      loops,
+      intents,
+      branches: activeBranches,
+      onSkip: (reason) => this.debugRecord('conversation-compile', reason),
+    }
+  }
+
+  mergeConversationPassInputs(existing, incoming) {
+    const byId = new Map()
+    for (const entry of [...(existing.utterances ?? []), ...(incoming.utterances ?? [])]) {
+      byId.set(entry.id, entry)
+    }
+    const utterances = [...byId.values()].sort((a, b) => Number(String(a.id).slice(2)) - Number(String(b.id).slice(2)))
+    const historyById = new Map([...(existing.history ?? []), ...(incoming.history ?? [])].map((entry) => [entry.id, entry]))
+    const history = [...historyById.values()].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
+    return {
+      ...existing,
+      ...incoming,
+      utterances,
+      history,
+      // 上下文用最新一次；原话集合保留两轮并集。
+      contextText: incoming.contextText || existing.contextText,
+    }
+  }
+
+  scheduleConversationPass(turn) {
+    const payload = this.buildConversationPassInput(turn)
+    if (payload === null) return
+    if (this._conversationPassBusy === true) {
+      // 快发下一句时不能把后到的一轮直接丢掉：把输入本身留住，fold 清空 tail 也不影响。
+      // 不是覆盖：第 3 轮紧接着来时，和第 2 轮的 pending 按原话 ID 合并。
+      this._conversationPassPending = this._conversationPassPending === null
+        ? payload
+        : this.mergeConversationPassInputs(this._conversationPassPending, payload)
+      this.debugRecord('conversation-compile', `deferred:${turn}`)
+      return
+    }
+    this.startConversationPass(payload)
+  }
+
+  startConversationPass(payload) {
     this._conversationPassBusy = true
-    void (async () => {
-      try {
-        const parsed = await compileConversation({
-          ctx: this.ctx,
-          engine: this,
-          config: this.config,
-          warn: this.warn,
-          utterances,
-          contextText,
-          facts,
-          loops,
-          onSkip,
-        })
-        if (parsed === null) return
-        this.debugRecord('conversation-compile', `ok:${parsed.claims.length}:${parsed.loops.length}:${(parsed.closedLoops ?? []).length}`)
-        await this.applyConversationCompile(parsed)
-      } catch {
-        // 对话编译是增量：失败不影响回合，也不编造候选。
-      } finally {
+    void this.runConversationPass(payload)
+      .catch(() => undefined)
+      .finally(() => {
         this._conversationPassBusy = false
-      }
-    })()
+        const pending = this._conversationPassPending
+        this._conversationPassPending = null
+        if (pending !== null) this.startConversationPass(pending)
+      })
+  }
+
+  /** 单独抽出，方便测试「忙时排队」；生产路径仍走 compileConversation。 */
+  async runConversationPass(payload) {
+    const { utterances, contextText, facts, loops, intents = [], branches = [], history = [], onSkip } = payload
+    const parsed = await compileConversation({
+      ctx: this.ctx,
+      engine: this,
+      config: this.config,
+      warn: this.warn,
+      utterances,
+      contextText,
+      facts,
+      loops,
+      intents,
+      branches,
+      history,
+      onSkip,
+    })
+    if (parsed === null) return
+    this.debugRecord('conversation-compile', `ok:${parsed.claims.length}:${parsed.loops.length}:${(parsed.closedLoops ?? []).length}:history${history.length}`)
+    await this.applyConversationCompile(parsed)
   }
 
   /** Extra 展示层：Mind 提交一份 view spec（渲染在「视图」页，不占对话与 L3）。 */
@@ -634,18 +836,26 @@ export class Engine {
     return activeFacts(this.state.facts)
   }
 
-  inboxView({ all = false } = {}) {
+  inboxItemWithBranch(item) {
+    if (item.branchId) return item
+    const jobId = this.state.loops.get(item.loopId)?.pointer
+    const branchId = this.state.jobs.get(jobId)?.branchId
+    return branchId ? { ...item, branchId } : item
+  }
+
+  inboxView({ all = false, includeDeferred = all } = {}) {
     const activeLoopIds = new Set(activeLoops(this.listLoops()).map((loop) => loop.id))
-    return selectView([...this.state.inbox.values()], {
+    return selectView([...this.state.inbox.values()].map((item) => this.inboxItemWithBranch(item)), {
       currentEpoch: this.state.epoch,
       activeLoopIds,
       all,
+      includeDeferred,
     })
   }
 
   /** 三区视图：unread（默认待读）/ history（已读、压后台、被合并）/ starred（星标）。 */
   inboxZone(zone) {
-    const items = [...this.state.inbox.values()]
+    const items = [...this.state.inbox.values()].map((item) => this.inboxItemWithBranch(item))
     if (zone === 'starred') {
       return items.filter((item) => item.status === 'starred').sort((a, b) => b.createdAt - a.createdAt)
     }
@@ -654,7 +864,7 @@ export class Engine {
         .filter((item) => item.status === 'read' || item.status === 'deferred' || item.status === 'superseded')
         .sort((a, b) => b.createdAt - a.createdAt)
     }
-    return this.inboxView({ all: true }).previews.map((entry) => entry.item)
+    return this.inboxView({ all: true, includeDeferred: false }).previews.map((entry) => entry.item)
   }
 
   /** 展开一条收件箱条目：从账本取回它的 note（brief + detail）。 */
@@ -665,7 +875,7 @@ export class Engine {
     const detailRef = note?.detailRef ?? null
     // 指针指向详情仓时按需读回；短详情仍内联在 note 里，原样返回。
     const detail = detailRef === null ? (note?.detail ?? null) : await this.readDetailText(detailRef)
-    return { item, note: note ?? null, detailRef, detail }
+    return { item: this.inboxItemWithBranch(item), note: note ?? null, detailRef, detail }
   }
 
   markInbox(id, action) {
@@ -712,37 +922,35 @@ export class Engine {
       })
       payload = { ...input, detail: entry.preview, detailRef: entry.hash }
     }
-    const note = makeNote({
-      id: `D-${this.state.counters.note + 1}`,
-      epoch: this.state.epoch,
-      at: this.now(),
-      ...payload,
-    })
-    const errors = validateNote(note)
-    if (errors.length > 0) throw new Error(`note 不成立：${errors.join('；')}`)
-    await this.enqueue(() => appendRecord(this.store, 'notes', note))
-    // 它做过的判断也要进它自己的上下文（SPEC §3「append 上…做的操作，做一个总结 note」）。
-    try {
-      await this.appendInkContext({ kind: 'note', text: `${note.kind}｜${note.claim}`, refs: [note.id] })
-    } catch {
-      // 上下文是增量：失败不影响决定落账。
-    }
-    const deliverable = note.kind === 'preview' || (blocking && note.kind === 'hold')
-    if (!deliverable) return note
-
-    const loopId =
-      note.kind === 'preview' && Array.isArray(note.loops) && note.loops.length > 0 ? note.loops[0] : null
-    const branchId = note.kind === 'preview' && typeof note.branch === 'string' ? note.branch : null
-    for (const item of [...this.state.inbox.values()]) {
-      const sameAnchor =
-        (loopId !== null && item.loopId === loopId) ||
-        (loopId === null && branchId !== null && item.branchId === branchId)
-      if (sameAnchor && (item.status === 'unread' || item.status === 'deferred')) {
-        await this.enqueue(() => appendRecord(this.store, 'inbox', { op: 'supersede', itemId: item.id, at: this.now() }))
+    return this.enqueue(async () => {
+      const note = makeNote({
+        id: `D-${this.state.counters.note + 1}`,
+        epoch: this.state.epoch,
+        at: this.now(),
+        ...payload,
+      })
+      const errors = validateNote(note)
+      if (errors.length > 0) throw new Error(`note 不成立：${errors.join('；')}`)
+      await appendRecord(this.store, 'notes', note)
+      try {
+        await this.appendInkContext({ kind: 'note', text: `${note.kind}｜${note.claim}`, refs: [note.id] })
+      } catch {
+        // 上下文是增量：失败不影响决定落账。
       }
-    }
-    await this.enqueue(() =>
-      appendRecord(this.store, 'inbox', {
+      const deliverable = note.kind === 'preview' || (blocking && note.kind === 'hold')
+      if (!deliverable) return note
+
+      const loopId = note.kind === 'preview' ? note.loops[0] ?? null : null
+      const branchId = typeof note.branch === 'string' ? note.branch : null
+      for (const item of this.state.inbox.values()) {
+        const sameAnchor =
+          (loopId !== null && item.loopId === loopId) ||
+          (note.kind === 'preview' && loopId === null && branchId !== null && item.branchId === branchId && !item.blocking)
+        if (sameAnchor && (item.status === 'unread' || item.status === 'deferred')) {
+          await appendRecord(this.store, 'inbox', { op: 'supersede', itemId: item.id, at: this.now() })
+        }
+      }
+      await appendRecord(this.store, 'inbox', {
         op: 'deliver',
         item: makeItem({
           id: `I-${this.state.counters.inbox + 1}`,
@@ -756,9 +964,9 @@ export class Engine {
           newConclusion: note.newConclusion === true,
           at: this.now(),
         }),
-      }),
-    )
-    return note
+      })
+      return note
+    })
   }
 
   // ── 交接简报与跨天恢复（SPEC §5.3 / §5.5） ──────────────────────────
@@ -851,7 +1059,43 @@ export class Engine {
       },
       candidates,
       // 所见视图的 L3 数据面：与注入 Mind 的 miopiik:l3 同一次装配、同一段原文。
-      l3: this.assembleL3(),
+      l3: (() => {
+        const current = this.l3Snapshot()
+        const landed = this.l3Landed
+        const evaluated = this.l3Injected
+        if (landed === null && this.l3LandedCleared) {
+          return {
+            ...current,
+            text: '',
+            sections: { facts: [], loops: [], inbox: [] },
+            sectionsSource: 'host-cleared',
+            injectedAt: null,
+            landedAt: null,
+            evaluatedAt: evaluated?.generatedAt ?? null,
+            source: 'host-cleared',
+            version: null,
+            currentVersion: this.state.l3Version ?? 0,
+            lagging: current.text !== '',
+          }
+        }
+        const shown = landed ?? evaluated ?? current
+        const text = shown.text ?? ''
+        return {
+          ...(landed !== null && evaluated !== null && evaluated.text === landed.text ? evaluated : current),
+          ...shown,
+          text,
+          injectedAt: landed?.at ?? null,
+          landedAt: landed?.at ?? null,
+          evaluatedAt: evaluated?.generatedAt ?? null,
+          source: landed !== null ? 'host-landed' : evaluated !== null ? 'provider-evaluated' : 'current',
+          sectionsSource: landed !== null
+            ? (evaluated !== null && evaluated.text === landed.text ? 'evaluated' : 'current')
+            : evaluated !== null ? 'evaluated' : 'current',
+          version: shown.version ?? null,
+          currentVersion: this.state.l3Version ?? 0,
+          lagging: text !== current.text,
+        }
+      })(),
       view: { widgets: this.listWidgets().slice(-3) },
       epoch: this.state.epoch,
       day: dayOf(this.now()),
@@ -1219,6 +1463,121 @@ export class Engine {
    * Operator 提问的唯一通道：能引用就自答（判例优先，其次事实卡），
    * 要发明就上报（blocking 预览进 Mind 收件箱）并让 Operator 按契约继续。
    */
+  /** 先从同一 J 的契约、分支引用和对话原话里找可精确引用的答复。 */
+  findCitedAnswer(query, job) {
+    if (job === undefined) return null
+    const branch = job?.branchId == null ? null : this.state.branches.get(job.branchId)
+    if (branch === null || branch === undefined) return null
+    // 词面相似只是候选，不是可回答判据：问句、待定、建议和旧说法都不许被复制成答案。
+    const notAnswer = /[？?]\s*$|(吗|呢|怎么|什么|哪一行|哪一种|哪个|是否|要不要|能不能|可不可以|多少|何时|谁)/u
+    const notSettled = /(还没想好|待定|未定|倾向|也许|或许|可能|建议|先不|暂时|等你定)/u
+    const answerable = (text) => {
+      const value = String(text ?? '').trim()
+      if (value === '') return false
+      if (notAnswer.test(value) || notSettled.test(value)) return false
+      return true
+    }
+    const candidates = []
+    const add = (text, citation, source, order = 0) => {
+      if (citation == null || !answerable(text)) return
+      candidates.push({ value: String(text).trim(), citation: String(citation), source, order })
+    }
+    for (const [key, value] of Object.entries(job?.contract ?? {})) add(value, job.id, `contract:${key}`)
+    if (branch.context?.premise) add(branch.context.premise, branch.id, 'branch:premise')
+    // 只取当前分支的原文引用；更晚的澄清优先，不把更早的旧说法翻出来。
+    const quotes = branch.context?.quotes ?? []
+    for (const [index, quote] of quotes.entries()) {
+      const observed = this.state.observations.find((entry) => entry.text === quote)
+      add(quote, observed === undefined ? branch.id : `U-${observed.seq}`, 'branch:quote', index)
+    }
+    for (const factId of branch.context?.facts ?? []) {
+      const fact = this.state.facts.get(factId)
+      if (fact !== undefined && fact.stale !== true) add(fact.claim, fact.id, 'branch:fact')
+    }
+    let best = null
+    for (const candidate of candidates) {
+      const score = similarity(query, candidate.value)
+      if (score < 0.3) continue
+      if (best === null || score > best.score || (score === best.score && candidate.order > best.order)) {
+        best = { ...candidate, score }
+      }
+    }
+    return best
+  }
+
+  /**
+   * 用户对 Operator 挂起问题的补充：只在原 J 仍 running 时用宿主 sendMessage
+   * 回到同一子会话；已经收口的任务不自动恢复，也不把收件箱已读当作已答。
+   */
+  async resolvePendingOperatorQuestion(text) {
+    const value = String(text ?? '').trim()
+    if (value === '') return null
+    // 只有明确的陈述才可能是答案；反问、继续讨论、没想好、撤回都不能拿去回流。
+    if (/[？?]\s*$|(吗|呢|还是|怎么|什么|是否|要不要|能不能|可不可以|没想好|不确定|待定|先别|暂不|先不|继续聊|再说|以后再)/u.test(value)) {
+      return null
+    }
+    const pendingJobs = [...this.state.jobs.values()].filter((entry) => {
+      const pending = entry.pendingQuestion
+      return entry.state === 'running' && entry.childId != null && pending != null &&
+        pending.answeredAt == null && pending.deliveredAt == null
+    })
+    if (pendingJobs.length === 0) return null
+    // 多个挂起任务时，只有唯一明显更相关的问题才回流，避免把答案配错任务。
+    const scored = pendingJobs
+      .map((entry) => ({ entry, score: similarity(value, String(entry.pendingQuestion?.question ?? '')) }))
+      .filter((item) => item.score >= 0.2)
+      .sort((a, b) => b.score - a.score)
+    if (scored.length === 0) return null
+    if (scored.length > 1 && scored[0].score - scored[1].score < 0.1) return null
+    const job = scored[0].entry
+    const question = String(job.pendingQuestion?.question ?? '')
+    const service = (() => { try { return this.ctx?.get?.('subagents') } catch { return undefined } })()
+    const sender = (() => { try { return this.ctx?.get?.('agents')?.get?.(this.sessionId) } catch { return undefined } })()
+    if (service === undefined || typeof service.sendMessage !== 'function' || sender === undefined) {
+      await this.recordAction({
+        action: '问答未回流',
+        target: job.id,
+        result: '宿主没有可用的 sendMessage 或父 agent',
+        refs: [job.id],
+      }).catch(() => undefined)
+      return null
+    }
+    try {
+      const messageId = await service.sendMessage(
+        sender,
+        job.childId,
+        [{ type: 'text', text: `用户补充回答：${value}` }],
+        { signal: AbortSignal.timeout(10_000) },
+      )
+      const deliveredAt = this.now()
+      await this.updateJob(job.id, {
+        pendingQuestion: {
+          ...(job.pendingQuestion ?? {}),
+          deliveredAt,
+          messageId: messageId == null ? null : String(messageId),
+          answer: value,
+          answeredAt: null,
+        },
+      })
+      // 这里只记宿主送达回执；Operator 真正收口仍由 job 完成/最终 note 单独记录。
+      await this.recordAction({
+        action: '问答送达',
+        target: job.id,
+        result: `messageId ${String(messageId ?? 'unknown')}：${value.slice(0, 100)}`,
+        refs: [job.id],
+      }).catch(() => undefined)
+      return { jobId: job.id, answer: value, messageId }
+    } catch (error) {
+      await this.recordAction({
+        action: '问答未回流',
+        target: job.id,
+        result: String(error?.message ?? error).slice(0, 160),
+        refs: [job.id],
+      }).catch(() => undefined)
+      return null
+    }
+  }
+
   async answerOperatorQuestion({ question, childId = null }) {
     const query = String(question ?? '').trim()
     if (query === '') throw new Error('问题不能为空')
@@ -1271,19 +1630,48 @@ export class Engine {
       }
     }
 
+    // 任务契约 / 分支原文 / 对话原话优先于「再问一次」；只答能逐字引用到的内容。
+    const quoteHit = this.findCitedAnswer(query, job)
+    if (quoteHit !== null) {
+      const citations = [quoteHit.citation, ...(job === undefined ? [] : [job.id])]
+      const record = await this.recordCase({ question: query, answer: quoteHit.value, citations })
+      await this.deliverNote({
+        kind: 'answer',
+        claim: `答复 Operator（引 ${quoteHit.citation}）：${quoteHit.value.slice(0, 50)}`,
+        why: 'cite:quote',
+        refs: [...new Set([...citations, record.id])],
+        conf: 'mid',
+        detail: `问题：${query}\n回答（原文）：${quoteHit.value}\n来源：${quoteHit.source}\n判例：${record.id}`,
+      })
+      return {
+        kind: 'answer',
+        answer: quoteHit.value,
+        citations,
+        source: 'quote',
+        caseId: record.id,
+        score: Number(quoteHit.score.toFixed(2)),
+      }
+    }
+
     // 不能自答的挂起，不猜（SPEC §5.4）：blocking 预览进收件箱，Operator 继续。
-    await this.deliverNote(
+    const hold = await this.deliverNote(
       {
         kind: 'hold',
         claim: `后台问了一件事，我手上没有可引用的答案`,
         why: 'no-citation',
         refs: jobRefs,
+        branch: job?.branchId ?? null,
         conf: 'low',
         question: `要不要现在定一下：${query.slice(0, 60)}`,
         detail: `Operator 原问题（不直接进对话）：${query}`,
       },
       { blocking: true },
     )
+    if (job !== undefined) {
+      await this.updateJob(job.id, {
+        pendingQuestion: { question: query, noteId: hold?.id ?? null, at: this.now(), answeredAt: null },
+      })
+    }
     return {
       kind: 'escalated',
       answer: null,
@@ -1494,7 +1882,135 @@ export class Engine {
    * 从对话的当前节点开一条分支。forkedAtTurn 是「对话的哪一轮」，
    * 这就是鱼骨的分叉点：分支不是凭空出现的，它总连着一句话。
    */
-  async openBranch({ label, summary = '', forkedAtTurn = null, premise = '', quotes = [], facts = [] }) {
+  latestUserSeq() {
+    const user = [...this.state.observations].reverse().find((entry) => entry.kind === 'user')
+    return user?.seq ?? 0
+  }
+
+  /**
+   * 宿主复核用户同意证据：只认「整句就是确认」或「明确的试做用语」。
+   * 不从长句里抠单字「好/行/对」——「行业好复杂，只是随便聊聊」不是同意。
+   * 同条消息可以先讨论再明确同意。问句不提供授权，拒绝或撤回整条优先。
+   */
+  isTrialConsent(text) {
+    const value = String(text ?? '').trim()
+    if (value === '') return false
+    // 「现有项目先别动」是范围限制，不是撤回这次试做；单独一句「先别动。」才是撤回。
+    // 只剥「旧资源 / 既有项目」这类明确对象；不剥「这个小样 / 当前试做」。
+    const scopedTarget = '(?:(?:现有|旧|原|其它|其他|别的)(?:项目|文件|目录|仓库|代码|小样|资源|版本|应用|工具))'
+    const scopedBefore = new RegExp(`${scopedTarget}[^，,。！？!?；;\\n]{0,24}(?:先别|别动|不要|别改)[^，,。！？!?；;\\n]{0,8}`, 'gu')
+    const scopedAfter = new RegExp(`(?:先别|别动|不要|别改)[^，,。！？!?；;\\n]{0,16}${scopedTarget}`, 'gu')
+    const effective = value.replace(scopedBefore, ' ').replace(scopedAfter, ' ')
+    const cancel = /先别急|缓一缓|不行|(?<!可)不可以|等等|算了|不要了|不做了/u
+    // 撤回试做与限制具体做法分开识别。例如「你不要读资料」仍允许授权 Operator 读。
+    const stopTrial = /(?:别|(?<!要)不要|先不|暂不|不再)(?:试|跑|动手|动(?=[。！!，,\s]|$|这|当前|本|临时|现在)|开工|开始|启动|执行|派发|继续|做(?:这|一版|试做|[。！!，,]|$))/u
+    if (cancel.test(effective) || stopTrial.test(effective)) return false
+    // 整句短确认（必须整句，不能是长句里的一个字）。
+    if (/^(行|可以|好|对|嗯|ok|okay)(呀|啊|吧)?[。！!，,\s]*$/iu.test(effective)) return true
+    const sentences = effective.match(/[^。！？!?；;\n]+[。！？!?；;]?/gu) ?? []
+    const tentative = /([？?]\s*$|(吗|呢)[。！!\s]*$|要不要|能不能|可不可以|也许|或许|假如|假设|如果)/u
+    const directive = /(试试|试一试|试一下|试一版|可以试|能做|做吧|开始做|动手|跑一版|开做|做个小样|(?:跑|做)一(?:个|次|版)[^，,。！？!?；;]{0,24}试做)/u
+    return sentences.some((sentence) => !tentative.test(sentence) && directive.test(sentence))
+  }
+
+  /** intent 只由 Mind 写：agreed=true 时盖上「最近一条用户原话」的序号，旧批准不能跨新用户消息生效。 */
+  normalizeTrialIntent(intent) {
+    if (intent === null || typeof intent !== 'object') return null
+    const agreed = intent.agreed === true
+    const contract = intent.contract !== null && typeof intent.contract === 'object' ? { ...intent.contract } : null
+    return {
+      ...intent,
+      agreed,
+      contract,
+      approvedSeq: agreed ? this.latestUserSeq() : null,
+    }
+  }
+
+  /** Ink 对话编译自己开的工作分支：来源、目标、引用必须齐；重复标签/摘要不重复开。 */
+  async createBranchFromCompile({ label, summary = '', premise = '', refs = [], forkedAtTurn = null }) {
+    const text = String(label ?? '').trim()
+    const summaryText = String(summary ?? '').trim()
+    if (text === '' || summaryText === '') return null
+    // 引文不采信模型自报：从 U-n 对应的真实 observation 逐字派生。
+    const observations = [...this.state.observations]
+    const sourceQuotes = []
+    for (const ref of Array.isArray(refs) ? refs : []) {
+      const seq = Number(String(ref).replace(/^U-/u, ''))
+      const observed = observations.find((entry) => entry.seq === seq)
+      if (observed !== undefined && String(observed.text ?? '').trim() !== '') sourceQuotes.push(String(observed.text))
+    }
+    if (sourceQuotes.length === 0) return null
+    const existing = this.listBranches().find((branch) =>
+      similarity(text, branch.label) >= 0.7 ||
+      (summaryText !== '' && branch.summary !== '' && similarity(summaryText, branch.summary) >= 0.65),
+    )
+    if (existing !== undefined) {
+      // 重复只复用，不覆盖 Mind/Ink 原有摘要；新信息应走独立来源，不靠相似度裸写。
+      return existing
+    }
+    const branch = await this.openBranch({
+      label: text,
+      summary: summaryText,
+      premise: String(premise ?? '').trim(),
+      quotes: [...new Set(sourceQuotes)].slice(0, 3),
+      forkedAtTurn: forkedAtTurn ?? this.turn,
+      createdBy: 'ink',
+    })
+    await this.recordAction({
+      action: '开分支',
+      target: branch.id,
+      result: text,
+      refs: [...new Set([branch.id, ...(Array.isArray(refs) ? refs : [])])],
+    }).catch(() => undefined)
+    return branch
+  }
+
+  /** 同会话折叠前的原文按题/引用检索：只回有限条，不把全量重新塞回每轮。 */
+  relevantHistory(query, { limit = 8 } = {}) {
+    const q = String(query ?? '').trim()
+    const candidates = this.state.observations
+      .filter((entry) => entry.kind === 'user' || entry.kind === 'assistant')
+      .map((entry) => ({ id: `U-${entry.seq}`, seq: entry.seq, role: entry.kind, text: String(entry.text ?? '') }))
+      .filter((entry) => entry.text !== '')
+    if (candidates.length === 0) return []
+    const bySeq = new Map(candidates.map((entry) => [entry.seq, entry]))
+    const referenced = new Set()
+    for (const fact of this.state.facts.values()) {
+      for (const ref of fact.provenance ?? []) {
+        if (/^U-\d+$/u.test(String(ref))) referenced.add(Number(String(ref).slice(2)))
+      }
+    }
+    for (const loop of this.state.loops.values()) {
+      if (/^U-\d+$/u.test(String(loop.pointer ?? ''))) referenced.add(Number(String(loop.pointer).slice(2)))
+    }
+    for (const branch of this.state.branches.values()) {
+      if (Number.isFinite(Number(branch.forkedAtSeq))) referenced.add(Number(branch.forkedAtSeq))
+      for (const quote of branch.context?.quotes ?? []) {
+        const observed = candidates.find((entry) => entry.text === quote)
+        if (observed !== undefined) referenced.add(observed.seq)
+      }
+    }
+    const refEntries = [...referenced]
+      .sort((a, b) => b - a)
+      .map((seq) => bySeq.get(seq))
+      .filter((entry) => entry !== undefined)
+    const recent = candidates.slice(-2)
+    const excluded = new Set([...refEntries, ...recent].map((entry) => entry.id))
+    const scored = candidates
+      .filter((entry) => !excluded.has(entry.id))
+      .map((entry) => ({ ...entry, score: similarity(q, entry.text) }))
+      .filter((entry) => entry.score >= 0.18)
+      .sort((a, b) => b.score - a.score)
+    const picked = []
+    for (const entry of [...refEntries, ...scored, ...recent]) {
+      if (picked.some((item) => item.id === entry.id)) continue
+      picked.push(entry)
+      if (picked.length >= limit) break
+    }
+    return picked.sort((a, b) => a.seq - b.seq)
+  }
+
+  async openBranch({ label, summary = '', forkedAtTurn = null, premise = '', quotes = [], facts = [], intent = null, createdBy = 'mind' }) {
     const text = String(label ?? '').trim()
     if (text === '') throw new Error('分支要有个名字')
     const branch = makeBranch({
@@ -1504,6 +2020,8 @@ export class Engine {
       premise,
       forkedAtTurn: forkedAtTurn ?? this.turn,
       forkedAtSeq: this.state.counters.obs,
+      intent: this.normalizeTrialIntent(intent),
+      createdBy,
       at: this.now(),
     })
     await this.enqueue(() => appendRecord(this.store, 'branches', { op: 'create', branch }))
@@ -1551,12 +2069,117 @@ export class Engine {
     return this.state.branches.get(id)
   }
 
+
+  /** 更新「值得试什么」意图；agreed 只由 Mind 在用户明确说试做后置 true。 */
+  async updateBranchIntent(id, intent) {
+    if (!this.state.branches.has(id)) throw new Error(`没有这条分支: ${id}`)
+    await this.enqueue(() =>
+      appendRecord(this.store, 'branches', { op: 'intent', branchId: id, intent: this.normalizeTrialIntent(intent), at: this.now() }),
+    )
+    return this.state.branches.get(id)
+  }
+
+  /**
+   * Ink 可以接手的试做意图：
+   * - 分支仍 open；
+   * - intent.agreed === true（用户明确同意试做）；
+   * - 六要素契约齐全；
+   * - 该分支还没有任何 job（避免每轮重复派发）。
+   * 模糊灵感不满足任何一条就继续留在分支里，不自动派发。
+   */
+  /**
+   * Ink 主动核验的材质授权：模型自报路径不算授权；必须能回溯到当前分支
+   * 的原文引用/前提或已交付任务契约，并在真实路径上确认未越出工作区（含软链接）。
+   */
+  resolveInspectionMaterial({ branchId, material, base = process.cwd() }) {
+    const branch = this.state.branches.get(branchId)
+    if (branch === undefined) return null
+    let root
+    try { root = realpathSync(resolvePath(String(base))) } catch { return null }
+    // 只认用户原话授权；Mind 回复可供理解/引用，但不能单独授予读文件。
+    // Ink/Mind 生成的 premise、job contract 也不是材料授权来源。
+    const userObservationTexts = new Set(
+      this.state.observations
+        .filter((entry) => entry.kind === 'user')
+        .map((entry) => String(entry.text ?? '').trim())
+        .filter((text) => text !== ''),
+    )
+    const texts = []
+    for (const quote of branch.context?.quotes ?? []) {
+      const value = String(quote ?? '').trim()
+      if (value !== '' && userObservationTexts.has(value)) texts.push(value)
+    }
+    // 用户在当前对话里明确点名过的材料也算来源；仍然要 realpath 落在工作区内。
+    for (const entry of this.state.observations.filter((item) => item.kind === 'user').slice(-8)) {
+      texts.push(String(entry.text ?? ''))
+    }
+    const extract = (text) => {
+      const matches = String(text).match(/(?:[A-Za-z0-9_.@~-]+\/)*[A-Za-z0-9_.@~-]+\.(?:html?|md|json|js|ts|tsx|css|txt)/gu) ?? []
+      return matches.map((value) => value.replace(/[),.;:]+$/u, ''))
+    }
+    const allowed = new Set()
+    for (const text of texts) {
+      for (const candidate of extract(text)) {
+        try {
+          const actual = realpathSync(resolvePath(root, candidate))
+          if (actual === root || actual.startsWith(`${root}${sep}`)) allowed.add(actual)
+        } catch {
+          // 不存在或不可解析的引用不构成授权。
+        }
+      }
+    }
+    let actual
+    try { actual = realpathSync(resolvePath(root, String(material))) } catch { return null }
+    if (actual !== root && !actual.startsWith(`${root}${sep}`)) return null
+    return allowed.has(actual) ? actual : null
+  }
+
+  dueInspections() {
+    const jobs = [...this.state.jobs.values()]
+    const latestUserSeq = this.latestUserSeq()
+    return this.listBranches().filter((branch) => {
+      if (branch.status !== 'open') return false
+      const inspection = branch.inspection
+      if (inspection === null || typeof inspection !== 'object') return false
+      const contract = inspection.contract
+      if (validateContract(contract).ok !== true) return false
+      if (!Array.isArray(inspection.refs) || inspection.refs.length === 0) return false
+      // 只认本次检查所依赖的最新用户原话；用户下一句改口/转题后，旧 inspection 失效。
+      if (!inspection.refs.includes(`U-${latestUserSeq}`) || latestUserSeq === 0) return false
+      if (!Array.isArray(inspection.materials) || inspection.materials.length !== 1) return false
+      // 一个分支只跑一次同类的主动核验，避免每轮重复开任务。
+      return !jobs.some((job) => job.branchId === branch.id && job.mode === 'inspection')
+    })
+  }
+
+  dueTrialIntents() {
+    const jobs = [...this.state.jobs.values()]
+    const latestUserSeq = this.latestUserSeq()
+    const latestUser = [...this.state.observations].reverse().find((entry) => entry.kind === 'user')
+    // 宿主复核：最新用户原话本身必须像明确的试做同意；旧批准/否定表达都无效。
+    if (!this.isTrialConsent(latestUser?.text)) return []
+    return this.listBranches().filter((branch) => {
+      const intent = branch.intent
+      if (intent === null || typeof intent !== 'object' || intent.agreed !== true) return false
+      // 批准必须来自最新一条用户原话；用户之后又说「先别动 / 继续聊」都会让旧批准失效。
+      if (Number(intent.approvedSeq) !== latestUserSeq) return false
+      const verdict = branch.verdict
+      if (verdict === null || typeof verdict !== 'object' || verdict.verdict !== 'try') return false
+      // Ink 的判断必须引用这条用户原话；没有证据不派发。
+      const evidence = `U-${latestUserSeq}`
+      if (!Array.isArray(verdict.refs) || !verdict.refs.includes(evidence)) return false
+      const contract = verdict.contract ?? intent.contract
+      if (validateContract(contract).ok !== true) return false
+      return !jobs.some((job) => job.branchId === branch.id)
+    })
+  }
+
   /** 读一条分支的切片（Mind 需要「进分支里看」时用）。 */
   branchSlice(id) {
     const branch = this.state.branches.get(id)
     if (branch === undefined) throw new Error(`没有这条分支: ${id}`)
     const notes = this.state.notes.filter(
-      (note) => note.branch === id || (Array.isArray(note.loops) && false),
+      (note) => note.branch === id || (note.branch == null && branch.jobs.includes(note.refs?.[0])),
     )
     return lossless({
       branch,
@@ -1605,7 +2228,7 @@ export class Engine {
   // ── 叙事折叠：影子 → 验收 → 原子替换（SPEC §5.1） ──────────────────
 
   /** 第一步：Ink 做影子折叠，先不替换任何东西。 */
-  async proposeFold({ archive = null, day = null } = {}) {
+  async proposeFold({ archive = null, day = null, boundary = null } = {}) {
     const built = buildArchive(this.state.observations)
     const at = this.now()
     const proposal = makeProposal({
@@ -1618,6 +2241,8 @@ export class Engine {
       settlements: settlementDraft(this.listLoops()),
       at,
     })
+    // 提案时的会话边界：批准时只用这一段，之后进入的回合不得被误折叠。
+    proposal.boundary = boundary
     await this.enqueue(() => appendRecord(this.store, 'folds', { op: 'propose', proposal }))
     return proposal
   }
@@ -1674,26 +2299,29 @@ export class Engine {
 
     let appliedSeq = null
     let replacement = 'not-attempted'
-    if (typeof replace !== 'function') {
-      replacement = 'no-replacer'
-    } else {
+    let applied = false
+    if (typeof replace === 'function') {
       // 替换动作由调用方注入（生产实现是 DSH 的 /compact；测试里可以给假实现）。
       try {
         const outcome = await replace(agent)
         if (outcome?.applied === true) {
           appliedSeq = outcome.seq ?? this.state.counters.obs
           replacement = 'applied'
+          applied = true
         } else {
           replacement = outcome?.reason ?? 'replacement-refused'
         }
       } catch (error) {
         replacement = `threw:${String(error?.message ?? error).slice(0, 80)}`
       }
+    } else {
+      replacement = 'no-replacer'
     }
 
+    // 先记「批准」，只有真的替换成功才记「已应用」；不能先写 applied 再试替换。
     await this.enqueue(() =>
       appendRecord(this.store, 'folds', {
-        op: 'apply',
+        op: applied ? 'apply' : 'approve',
         foldId: id,
         at,
         by: 'mind',
@@ -1703,9 +2331,9 @@ export class Engine {
     )
     return {
       proposal: this.state.folds.get(id),
-      settled: 'applied',
-      // 提案已验收 = 已记账；contextReplaced 表示上下文是否真的被替换（受 DSH 隔离限制时会是 false）。
-      contextReplaced: appliedSeq !== null,
+      settled: applied ? 'applied' : 'approved',
+      // 提案已验收 = 已记账；contextReplaced 表示上下文是否真的被替换。
+      contextReplaced: applied,
       reason: replacement,
     }
   }
@@ -1859,72 +2487,82 @@ export class Engine {
    * L3：Mind 每轮看见的后台摘要。text（原文）与 sections（分节现值）出自同一次装配，
    * 快照的 l3 块与 prompt.js 注入的 miopiik:l3 因此永远同文（防漂移靠结构，不靠约定）。
    */
-  assembleL3() {
-    const loops = activeLoops(this.listLoops())
-    const dormant = this.listLoops().filter((loop) => loop.status === 'dormant').length
-    const view = this.inboxView({ all: false })
+  /** 截短一行，给 ID 短标签用。 */
+  shortLabel(text, max = 24) {
+    const value = String(text ?? '').replace(/\s+/gu, ' ').trim()
+    if (value === '') return ''
+    return value.length > max ? `${value.slice(0, max)}…` : value
+  }
 
+  /** ID 的短标签：第一次回给 Mind 时必须带「这是什么」。 */
+  labelOf(id) {
+    if (typeof id !== 'string' || id === '') return ''
+    const prefix = id.slice(0, 1)
+    if (prefix === 'J') return this.state.jobs.get(id)?.label ?? ''
+    if (prefix === 'B') return this.state.branches.get(id)?.label ?? ''
+    if (prefix === 'F') return this.state.facts.get(id)?.claim ?? ''
+    if (prefix === 'L') return this.state.loops.get(id)?.text ?? ''
+    if (prefix === 'I') return this.state.inbox.get(id)?.claim ?? ''
+    if (prefix === 'P') return this.listDrafts().find((draft) => draft.id === id)?.title ?? ''
+    if (prefix === 'D') {
+      const note = [...this.state.notes].reverse().find((entry) => entry.id === id)
+      return note?.claim ?? ''
+    }
+    return ''
+  }
+
+  formatRef(id) {
+    if (typeof id !== 'string' || id === '') return ''
+    const label = this.shortLabel(this.labelOf(id), 18)
+    return label === '' ? id : `${id}「${label}」`
+  }
+
+  /**
+   * L3 渲染：扁平事件日志，类型前缀 历史 / 需你决定 / 简报。
+   * - 不写事实、开环、运行中、草稿、负载、节奏；这些留在账本，Mind 按需拉。
+   * - 分支更新归 [简报]；ID 第一次出现带短标签。
+   * - 空就是空串，不制造噪音。
+   */
+  renderL3() {
     const lines = []
-    const briefing = this.latestBriefing()
     const today = dayOf(this.now())
     const hardBreak = [...this.state.briefings]
       .reverse()
       .find((record) => record.kind === 'hard-break' && record.detectedDay === today)
+    const briefing = this.latestBriefing()
+
     if (hardBreak !== undefined) {
-      lines.push(`## 上次对话停在第 ${hardBreak.day} 天，没有收工简报——先承认断点，再继续（SPEC §5.2）`)
+      lines.push(`[历史] 上次停在第 ${hardBreak.day} 天，没有收工简报`)
       const materials = [...this.state.briefings]
         .reverse()
         .find((record) => record.kind === 'auto-materials' && record.day === hardBreak.day)
-      if (materials !== undefined) {
-        if (materials.progress) lines.push(`盘外素材·推进：${materials.progress}`)
-        if (materials.loops) lines.push(`盘外素材·悬着：${materials.loops}`)
-        if (materials.running) lines.push(`盘外素材·在跑：${materials.running}`)
-        if (materials.drafts) lines.push(`盘外素材·草稿：${materials.drafts}`)
-        lines.push('注：这是 Ink 整理的素材，不是你写的简报；开工时按自己的话重建。')
+      if (materials !== undefined && materials.progress) {
+        lines.push(`[历史] 盘外素材：${this.shortLabel(materials.progress, 40)}`)
       }
-      lines.push('')
     } else if (briefing !== null && briefing.day < today) {
-      lines.push(`## 交接简报（${briefing.day} 写的，今天是 ${today}——开工先看这个）`)
-      if (briefing.progress) lines.push(`推进：${briefing.progress}`)
-      if (briefing.loops) lines.push(`开环：${briefing.loops}`)
-      if (briefing.running) lines.push(`在跑：${briefing.running}`)
-      if (briefing.drafts) lines.push(`草稿：${briefing.drafts}`)
-      if (briefing.next) lines.push(`下步（你昨天想的）：${briefing.next}`)
+      const handoff = [briefing.progress, briefing.next ? `下步：${briefing.next}` : '']
+        .filter((part) => part !== '')
+        .join('；')
+      lines.push(`[历史] 交接简报（${briefing.day}）：${this.shortLabel(handoff || '（简报没有留下下一句）', 90)}`)
       const updates = this.state.briefings.filter(
         (record) => record.kind === 'overnight' && record.afterBriefingAt === briefing.at,
       )
-      for (const update of updates) lines.push(`隔夜更新：${update.text}`)
-      lines.push('')
+      if (updates.length > 0) {
+        lines.push(`[历史] 隔夜更新：${updates.map((update) => this.shortLabel(update.text, 40)).join('；')}`)
+      }
     } else {
       const lastObserved = this.state.observations[this.state.observations.length - 1]
       const lastDay = lastObserved !== undefined && Number.isFinite(lastObserved.day) ? lastObserved.day : today
-      if (today - lastDay >= 1) {
-        lines.push(`## 上次对话停在第 ${lastDay} 天，没有收工简报——先承认断点，再继续（SPEC §5.2）`)
-        const materials = [...this.state.briefings]
-          .reverse()
-          .find((record) => record.kind === 'auto-materials' && record.day === lastDay)
-        if (materials !== undefined) {
-          if (materials.progress) lines.push(`盘外素材·推进：${materials.progress}`)
-          if (materials.loops) lines.push(`盘外素材·悬着：${materials.loops}`)
-          if (materials.running) lines.push(`盘外素材·在跑：${materials.running}`)
-          if (materials.drafts) lines.push(`盘外素材·草稿：${materials.drafts}`)
-          lines.push('注：这是 Ink 整理的素材，不是你写的简报；开工时按自己的话重建。')
-        }
-        lines.push('')
-      }
+      if (today - lastDay >= 1) lines.push(`[历史] 上次对话停在第 ${lastDay} 天，没有收工简报`)
     }
-    // 开工时把星标带上来（SPEC §3.3）：星标是跨天标记，比开环轻、比事实卡重。
+
     const opening = hardBreak !== undefined || (briefing !== null && briefing.day < today)
     const starred = [...this.state.inbox.values()].filter((item) => item.status === 'starred')
     if (opening && starred.length > 0) {
-      lines.push(`星标（跨天带上来）：${starred.length} 条`)
-      for (const item of starred.slice(0, 3)) {
-        const question = item.question === null ? '' : ` → ${item.question}`
-        lines.push(`- ${item.claim}${question}`)
-      }
-      lines.push('')
+      lines.push(`[历史] 星标 ${starred.length} 条：${starred.slice(0, 3).map((item) => this.formatRef(item.id)).join('、')}`)
     }
 
+    // 需你决定：阻塞、收工与折叠。低置信结论随简报留待核对。
     const today2 = dayOf(this.now())
     const wroteToday = this.state.briefings.some(
       (record) => record.day === today2 && (record.kind === undefined || record.kind === null),
@@ -1933,96 +2571,94 @@ export class Engine {
       .reverse()
       .find((record) => record.kind === 'closing-signal' && record.day === today2)
     if (closing !== undefined && !wroteToday) {
-      lines.push('## 这次对话像是在收工')
-      lines.push(`用户最后一句：「${closing.quote}」`)
-      lines.push('如果今天到这儿，用 ink_brief save 写一段交接（推进/开环/在跑/草稿/下步），明天的你才接得上；不写也不算错。')
-      lines.push('')
+      lines.push(`[需你决定] 这次对话像是在收工：要写交接吗？（「${this.shortLabel(closing.quote, 20)}」）`)
     }
-
     const pendingFold = this.pendingFold()
     if (pendingFold !== null) {
-      lines.push('## 有一条折叠提案等你验收')
-      lines.push(
-        `档案 ${pendingFold.archive.trim().length} 字（覆盖 ${pendingFold.covered}/${pendingFold.total} 条），牵动开环 ${pendingFold.settlements.length} 条。`,
-      )
-      lines.push('验收判据只有一条：折叠之后，每条仍然活跃的开环都还得接得上。用 ink_fold review / approve / reject。')
-      lines.push('')
+      lines.push(`[需你决定] 折叠提案 ${pendingFold.id}：档案 ${pendingFold.archive.trim().length} 字，牵动开环 ${pendingFold.settlements.length} 条；要审吗？`)
+    }
+    const allUnread = [...this.state.inbox.values()].filter((item) => item.status === 'unread')
+    const activeLoopIds = new Set(activeLoops(this.listLoops()).map((loop) => loop.id))
+    const notesById = new Map(this.state.notes.map((note) => [note.id, note]))
+    const decisions = []
+    const updates = []
+    for (const raw of allUnread) {
+      const item = this.inboxItemWithBranch(raw)
+      if (item.blocking) decisions.push(item)
+      else updates.push(item)
+    }
+    const viewOptions = { currentEpoch: this.state.epoch, activeLoopIds }
+    const inboxLine = (item) => {
+      const branch = item.branchId ? ` · ${this.formatRef(item.branchId)}` : ''
+      const prior = notesById.get(item.noteId)?.contradiction?.utteranceId
+      const correction = prior ? ` · 待核对先前说法 ${prior}` : ''
+      const question = item.question === null ? '' : ` → ${this.shortLabel(item.question, 40)}`
+      return `${item.id}「${this.shortLabel(item.claim, 60)}」${branch}${correction}${question}`
+    }
+    const decisionView = selectView(decisions, viewOptions)
+    for (const { item } of decisionView.previews) lines.push(`[需你决定] ${inboxLine(item)}`)
+    if (decisionView.hiddenCount > 0) {
+      lines.push(`[需你决定] …还有 ${decisionView.hiddenCount} 条未展开；ink_inbox list`)
     }
 
-    const openBranchCount = this.listBranches().length
-    const activeFactList = this.listFacts()
-    const factStats = this.factStats()
-    if (factStats.active >= 8) {
-      const kb = (factStats.bytes / 1024).toFixed(1)
-      lines.push(`已定结论：${factStats.active} 条 / ${kb} KB（近七天新增或修订 ${factStats.recent} 条）`)
-      if (factStats.duplicates.length > 0) {
-        const pairs = factStats.duplicates.map((dup) => `${dup.a}≈${dup.b}`).join('、')
-        lines.push(`- 疑似重复：${pairs}（是同一件事的话，失效掉一条）`)
+    // 先看可接回对话的结果，再看动作与分支状态。Mind 可以决定何时打开或缓读。
+    let briefChars = 0
+    let hiddenBrief = 0
+    const pushBrief = (line) => {
+      if (briefChars > 0 && briefChars + line.length > L3_BRIEF_CHARS) {
+        hiddenBrief += 1
+        return false
       }
+      lines.push(line)
+      briefChars += line.length
+      return true
     }
-    const idle =
-      loops.length === 0 && view.previews.length === 0 && openBranchCount === 0 && activeFactList.length === 0 && lines.length === 0
-    if (!idle) {
-      lines.push('## 后台（Ink）')
-      if (view.previews.length > 0) {
-        lines.push(`收件箱待读 ${view.previews.length + view.hiddenCount} 条：`)
-        for (const entry of view.previews) {
-          const loop = entry.item.loopId === null ? '' : `（${entry.item.loopId}）`
-          const question = entry.item.question === null ? '' : ` → ${entry.item.question}`
-          lines.push(`- [${['T0', 'T1', 'T2', 'T3'][entry.tier]}] ${entry.item.claim}${loop}${question}`)
-        }
-        if (view.hiddenCount > 0) lines.push(`- …还有 ${view.hiddenCount} 条未显示`)
-        // 有东西可展示时才给节奏：Ink 不规定时机，只让 Mind 看得见（SPEC §4.5）。
-        const rhythm = this.conversationRhythm()
-        if (rhythm !== null) lines.push(`节奏：${rhythm}`)
-      }
-      if (loops.length > 0) {
-        lines.push(`悬着的事：活跃 ${loops.length} / 休眠 ${dormant}（上限 ${this.loopCap()}）`)
-        for (const loop of loops.slice(0, 5)) {
-          const condition = loop.closureCondition === null ? '' : `｜闭合条件：${loop.closureCondition}`
-          const hint = loop.suggestedClose === true ? '（Ink 提示：看似已解）' : ''
-          lines.push(`- [${loop.id}] ${loop.text}${condition}${hint}`)
-        }
-        if (loops.length > 5) lines.push(`- …还有 ${loops.length - 5} 条活跃开环`)
-      }
-      const workload = this.lastWorkload
-      if (workload !== null && workload.toolCount >= 6 && !workload.coveredByBranch) {
-        lines.push(
-          `上一轮做了 ${workload.toolCount} 次工具调用，没有分支承载它——如果这已经是一条要推进的线，开一条分支；如果只是查一下，忽略这行。`,
-        )
-      }
-      const branchLines = describeBranches(
-        [...this.state.branches.values()],
-        [...this.state.jobs.values()],
-      )
-      if (branchLines.length > 0) {
-        lines.push('鱼骨分支：')
-        for (const line of branchLines) lines.push(`- ${line}`)
-      }
-      if (activeFactList.length > 0 && activeFactList.length < 8) {
-        lines.push(`已定结论：${activeFactList.slice(0, 4).map((fact) => `[${fact.id}] ${fact.claim}`).join('；')}`)
-      }
+    const updateView = selectView(updates, viewOptions)
+    for (const { item } of updateView.previews) pushBrief(`[简报] ${inboxLine(item)}`)
+    const actions = (this.state.inkTail ?? []).filter((entry) => entry.kind === 'action').reverse()
+    for (const entry of actions) {
+      const refs = (entry.refs ?? [])
+        .map((id) => this.formatRef(id))
+        .filter((text) => text !== '')
+        .slice(0, 2)
+      pushBrief(`[简报] ${this.shortLabel(entry.text, 80)}${refs.length > 0 ? ` · ${refs.join('、')}` : ''}`)
     }
-    // 原文与分节同源：sections 直接取自装配过程用过的那些现值，不再二次计算。
+    const branches = [...this.state.branches.values()]
+    const branchLines = describeBranches(
+      branches,
+      [...this.state.jobs.values()],
+      { max: branches.length },
+    )
+    for (const line of branchLines) pushBrief(`[简报] ${line}`)
+    const hiddenInbox = updateView.hiddenCount
+    if (hiddenBrief + hiddenInbox > 0) {
+      lines.push(`[简报] …还有 ${hiddenBrief + hiddenInbox} 条未展开；ink_status / ink_inbox list`)
+    }
+
+    let visible = lines.slice(0, MAX_L3_LINES)
+    if (lines.length > MAX_L3_LINES) {
+      visible = lines.slice(0, MAX_L3_LINES - 1)
+      visible.push(`[简报] …还有 ${lines.length - (MAX_L3_LINES - 1)} 行未展开；ink_status`)
+    }
     return {
-      text: idle ? '' : lines.slice(0, MAX_L3_LINES).join('\n'),
+      text: visible.length === 0 ? '' : visible.join('\n'),
       generatedAt: this.now(),
       sections: {
-        facts: activeFactList.map((fact) => ({
+        facts: this.listFacts().map((fact) => ({
           id: fact.id,
           claim: fact.claim,
           conf: fact.conf,
           source: fact.source,
           scope: fact.scope ?? 'session',
         })),
-        loops: loops.map((loop) => ({
+        loops: activeLoops(this.listLoops()).map((loop) => ({
           id: loop.id,
           text: loop.text,
           type: loop.type,
           closureCondition: loop.closureCondition,
           suggestedClose: loop.suggestedClose === true,
         })),
-        inbox: view.previews.map((entry) => ({
+        inbox: this.inboxView({ all: false }).previews.map((entry) => ({
           id: entry.item.id,
           tier: ['T0', 'T1', 'T2', 'T3'][entry.tier],
           claim: entry.item.claim,
@@ -2032,8 +2668,34 @@ export class Engine {
     }
   }
 
+  /** 预装配：回合结束后调用；下一轮优先用这份，不在请求装配时现算。 */
+  prepareL3() {
+    const fresh = this.renderL3()
+    this.l3Prepared = { ...fresh, version: this.state.l3Version ?? 0, day: dayOf(this.now()) }
+    return this.l3Prepared
+  }
+
+  /** 取当前可用的 L3：预装配快照版本匹配就用它；否则现算一次（首轮无快照 / 有变更）。 */
+  l3Snapshot() {
+    const version = this.state.l3Version ?? 0
+    const day = dayOf(this.now())
+    if (this.l3Prepared !== null && this.l3Prepared.version === version && this.l3Prepared.day === day) {
+      return this.l3Prepared
+    }
+    const fresh = this.renderL3()
+    this.l3Prepared = { ...fresh, version, day }
+    return this.l3Prepared
+  }
+
+  assembleL3() {
+    return this.l3Snapshot()
+  }
+
   /** L3 原文（prompt.js 注入 miopiik:l3 用的就是它）：空着就是空串，不制造噪音。 */
   l3Text() {
-    return this.assembleL3().text
+    const snapshot = this.l3Snapshot()
+    // prompt.js 每轮注入的就是这一版；「所见」页面读注入版本，不读当前后台。
+    this.l3Injected = snapshot
+    return snapshot.text
   }
 }

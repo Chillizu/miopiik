@@ -50,11 +50,11 @@ test('任务板开卡失败不能阻断派发，且归属在中间层模块', ()
   assert.match(source, /from '\.\/taskboard\.js'/, 'operator 应使用中间层的任务板模块')
 })
 
-test('「做了很多事却没有分支承载」要进 L3 可见性，而不是写成规则', () => {
+test('「做了很多事却没有分支承载」归 Ink 管理，不塞进 L3', () => {
   const engineSource = readFileSync(join(here, '..', 'host', 'engine.js'), 'utf8')
   assert.match(engineSource, /this\.lastWorkload = \{ turn, toolCount, coveredByBranch \}/, '要记录上一轮的工具强度')
-  assert.match(engineSource, /没有分支承载它——如果这已经是一条要推进的线/, 'L3 要摆出这条事实')
-  assert.match(engineSource, /如果只是查一下，忽略这行/, '给 M 留不做判断的自由')
+  assert.doesNotMatch(engineSource, /没有分支承载它——如果这已经是一条要推进的线/, '这条事实留在后台，不再写进 L3')
+  assert.match(engineSource, /renderL3/, 'L3 由三段渲染入口负责')
 })
 
 test('resolveOperatorModel：支持 provider/model 简写、显式 provider+model、config 默认值与空回退', () => {
@@ -271,4 +271,13 @@ test('assertAllowedOperatorModel 与 createOperator：遵循 DSH subagentModelSe
       services: servicesDisabled,
     }),
   )
+})
+
+
+test('Ink 试做生产入口：turn/end 后经 engine.queue 走 dispatchDueTrials', () => {
+  const source = readFileSync(join(here, '..', 'index.js'), 'utf8')
+  assert.match(source, /dispatchDueTrials/)
+  assert.match(source, /event\?\.type === 'turn\/end'/)
+  assert.match(source, /engine\.queue/)
+  assert.match(source, /isRootSession\(agent\)/)
 })

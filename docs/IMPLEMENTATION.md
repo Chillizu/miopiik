@@ -2,7 +2,7 @@
 
 > 对照 [SPEC.md](../SPEC.md) 的条款，列出当前实现位置与状态。
 > 状态：`[OK]` 已实现并验证 ｜ `[PARTIAL]` 部分实现 ｜ `[TODO]` 未实现（见 SPEC §11 / §13.8 / §13.14）。
-> 最近复核：2026-11-28（`node --test` 233 项：232 通过 / 1 跳过 / 0 失败）。
+> 最近复核：2026-11-28（`node --test` 249 项：248 通过 / 1 跳过 / 0 失败）。
 
 | SPEC | 实现位置 | 状态 |
 |---|---|---|
@@ -53,7 +53,7 @@
 | §9 术语表 | `client.js` 文案 | `[OK]` |
 | §10 验收 1–8 | 见 SPEC §11.3 | `[PARTIAL]` 1–4 实测；5 改为静默编译 + 低置信收件箱；8 功能页 + 右栏 |
 | §13.1 对话编译与静默吸收 | `host/converse.js` + `engine.applyConversationCompile`（`kind: absorb`、`suggestedClose`、低置信闸门） | `[OK]` 单测覆盖 |
-| §13.2 装配式 L3 | `engine.assembleL3`（text/sections 同源）；`host/prompt.js` `miopiik:l3` 注入 | `[OK]` 同文单测 |
+| §13.2 装配式 L3 | `engine.renderL3` / `prepareL3` / `l3Snapshot`：历史 / 需你决定 / Ink 简报；ID 短标签；预算选择；`host/prompt.js` `miopiik:l3` 注入 | `[PARTIAL]` 文本与预装配已落；真 delta / 宿主契约待定 |
 | §13.3 全量流水 | `host/audit.js`（`collectAuditRows` / `auditPage`）+ `host/commands.js` `/miopiik audit` | `[OK]` 单页上限 200，单测覆盖 |
 | §13.4 鱼骨 `graph.links` / `turnsTotal` / `turnsTruncated` | `engine` 快照 `graph` 载荷 | `[OK]` |
 | §13.5 双协议零依赖 Config | `host/config-defaults.js`（`Config` / `VOLATILE_KEYS` / `readConfig`）+ `client.js` 4 控件 | `[OK]` 热生效单测覆盖 |
@@ -68,6 +68,26 @@
 | §13.14 规格同步 | `SPEC.md` 本文；原始对话取证 + 现状表 | `[OK]` 文档同步，不改设计意图 |
 | §13.15 Ink 定位/上下文（讨论稿） | `docs/INK-ARCHITECTURE.md`；`engine.recordAction` + `kind: 'action'`；`engine.checkIdle`；流水 action 行 + 所见「Ink 动作」段 | `[PARTIAL]` 动作笔记 + 空闲提议 + 动作视角已落；propose/confirm、自执行、自动派发、消息信封未实现 |
 
+## L3 三段、预装配与协作边界（2026-11-28）
+
+- **L3 文本**：扁平事件日志，前缀 `[历史]` / `[需你决定]` / `[简报]`；分支更新归简报；事实、开环、运行中、草稿、节奏、负载不再塞进文本，保留在 `sections` / 账本，Mind 按需拉。
+- **预算而非固定条数**：`需你决定` 用 `inboxPreviewChars` 预算，`简报` 用 400 字预算；装不下时写「还有 N 条未展开；ink_inbox list / ink_status」，不硬编码 2/3 条。
+- **预装配**：`finishTurn` 结束后 `prepareL3()`；下一轮用户消息优先用上一轮完成的版本，允许半轮～一轮延迟。首轮无快照时按当前状态现算（假设）；`l3Version` / 日期变化时重算。
+- **对话时机**：Mind 先回答用户眼下的问题。普通结果和低置信待核对项都随简报留待相关话题，确实等用户拍板的事项可以简短确认。压后台的条目仍可从收件箱历史或原分支找回。
+- **所见**：优先宿主实际落地的 `user/message`（`source.kind=runtime-context`，`source.sections` 里有 `miopiik:l3`）；没有落地记录时标为 `provider-evaluated`（最近求值，不等于模型已收到）；宿主最新快照没有 L3 区块时标 `host-cleared` 并显示空，不回退旧文字。
+- **宿主快照语义**：DSH `joinContextSections` + `RuntimeContextProjection` 比较的是所有动态区块组成的完整快照；整份相同去重，其他 provider 变化时整份重发，未变的 L3 也可能被带上。**这是覆盖式快照，不是 per-provider delta**；真 delta 需要改宿主契约，A/B 未定。不能用空串省掉仍生效的 L3。
+- **折叠**：`settleFold` 只记 `approved`；宿主 `dsh-compaction-basic.compactRegion(start,end,agent,signal)` 在 open turn 内自行 summarize，不接收已审 archive，turn/end 调用还可能 no open turn。当前生产 `ink_fold approve` 保留原上下文，返回 `host-no-approved-archive-contract`；提案边界在 propose 时记录（`boundary`），供未来安全契约接入，不把 mock 成功当宿主已同步替换。
+- **对话编译忙时**：pending 保留**完整输入**并按原话 ID 合并（不是单 turn 覆盖）；fold 清空 `inkTail` 后仍可编译后到轮；快发场景已测 1→2→3 轮。
+- **协作场景**：`test/collab-scenario.test.js` 用真实 `ink_branch` / `ink_dispatch` / `finishTurn` / Operator 回传跑通「聊出灵感 → Mind 意图 → Ink 派发 → 继续聊 → 结果回 Ink → L3 接回」。
+
+## 意图与 Ink 试做（2026-11-28）
+
+- **Mind 交接意图**：讨论里提出的试做和用户指名交给 Ink 的试做走 `ink_branch`，记录目标、依据和 `agreed`。交接后 Mind 继续讨论，具体核查由后台接手。用户直接委托已定型的任务仍可用 `ink_dispatch`。
+- **Ink 判定**：`compileConversation` 同一次推理里最多产出一条 `trial`（`defer` / `try`），必须引用用户原话 U-n；`try` 时可补齐六要素契约。`engine.applyTrialVerdict` 把它挂到分支，不发新通知。
+- **宿主复核后才派发**：`dueTrialIntents()` 要求 `intent.agreed`、批准 seq 等于最新用户原话、trial 为 `try` 且引用该 U-n、六要素契约有效。宿主复核单独的确认或明确的试做指令，支持在同一条消息里先问再同意。拒绝和撤回优先。`index.js` 在 `turn/end` 后经 `engine.queue` 调 `dispatchDueTrials`，复用现有 `operator.start`。
+- **并发安全**：`operator.start` 的 job/loop 编号分配与 addLoop/addJob 用同一 Engine 的短锁串行化，放锁后才启动 Operator，不等整段任务。
+- **结果与边界**：结果仍走 Operator → Ink 收件箱 → L3，保留原分支和证据。Mind 组织面向用户的表达，并选择接回时机。模糊、未同意、契约不足或批准失效的意图留在分支里。
+
 ## 已知限制（2026-11-28）
 
 1. **分支递归未实现**：`host/branches.js` 只有 `forkedAtTurn`，`forkedFrom` 永远 `'trunk'`；原话 seq 15 要求「分支可以进一步递归」。
@@ -78,7 +98,7 @@
 6. **`suggestedClose` 不落日志**：只改内存 loop，重启回放后提示消失。
 7. **M 侧工具面只硬了一半**：子 agent 被 deny 12 个 `ink_*`；M 仍持有 bash 等宿主默认工具。
 8. **自然打断仍靠手动 epoch**：`ink_epoch advance` 由 Mind 调，没有自动话题切分。
-9. **折叠替换受 DSH compaction 隔离**：排到 `turn/end`；失败时 `contextReplaced:false` 并留 `reason`，不是静默。
+9. **折叠替换缺宿主契约**：已审 archive 无法通过 `dsh-compaction-basic.compactRegion` 安全应用（它自行 summarize、需要 open turn）；当前 `approved` 后保留原上下文并留 `host-no-approved-archive-contract`，需宿主提供应用已审档案的契约。
 10. **Ink 静默事实的余量**：`conf:"low"` 已进收件箱；mid/high/未标注仍静默进 L3，靠 provenance / revise / invalidate / user 权威兜底。
 11. **章程软约束余量**：展示时机、开场只说一件事、不播报进度等仍无技术强制。
 12. **跨分支可见性验收未记**：`graph.links` + 客户端连线/图例/空态已落地并有测试；用户验收状态未单独记账。

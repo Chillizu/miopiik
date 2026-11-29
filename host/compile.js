@@ -83,8 +83,13 @@ export function resolveModel(ctx, engine, config) {
   if (configured?.provider !== undefined && configured?.model !== undefined) {
     return { provider: String(configured.provider), model: String(configured.model) }
   }
-  const selection = engine?.modelHint
-  if (selection?.provider !== undefined && selection?.model !== undefined) return selection
+  try {
+    const hint = engine?.modelHint
+    const selection = typeof hint === 'function' ? hint() : hint
+    if (selection?.provider !== undefined && selection?.model !== undefined) return selection
+  } catch {
+    // Older hosts can still use the default model when no session selection can be read.
+  }
   try {
     const current = ctx.get('agentDefaultModel')?.currentSelection?.()
     if (current?.provider !== undefined && current?.model !== undefined) {
@@ -115,6 +120,7 @@ export async function compileResult({ ctx, engine, job, resultText, config, warn
   if (llm === undefined || model === undefined) {
     return fallbackPreview(job, `「${clip(job.contract?.goal ?? job.label)}」有结果了`, '要不要看原始结果？', text)
   }
+  const utterances = engine?.relevantUtterances?.(`${job.contract?.goal ?? job.label}\n${text}`, { recent: 4, similar: 4 }) ?? []
 
   const ask = async (reminder) => {
     let out = ''
@@ -131,7 +137,7 @@ export async function compileResult({ ctx, engine, job, resultText, config, warn
               text: [
                 `## Contract goal\n${job.contract?.goal ?? job.label}`,
                 `## Mind 对用户说过的话（含较早的；可能是 claim，也可能说错）\n${
-                  (engine?.relevantUtterances?.(`${job.contract?.goal ?? job.label}\n${text}`, { recent: 4, similar: 4 }) ?? [])
+                  utterances
                     .map((entry) => (typeof entry === 'string' ? entry : `${entry.id}｜${entry.text}`))
                     .map((line) => `- ${line}`)
                     .join('\n') || '（无）'
@@ -187,14 +193,21 @@ export async function compileResult({ ctx, engine, job, resultText, config, warn
     return note
   }
 
-  if (parsed.kind === 'absorb') {
+  const cited = parsed.contradicts && parsed.contradictStatement !== ''
+    ? utterances.find((entry) => typeof entry?.id === 'string' &&
+      (parsed.contradictsUtterance === '' || entry.id === parsed.contradictsUtterance) &&
+      entry.text?.includes(parsed.contradictStatement))
+    : undefined
+  const contradiction = cited === undefined ? null : { utteranceId: cited.id, statement: parsed.contradictStatement }
+  if (parsed.kind === 'absorb' && contradiction === null) {
     return {
       kind: 'absorb',
       claim: parsed.claim,
       why: 'compile:no-signal',
       conf: parsed.conf,
-      refs: [],
+      refs: [job.id],
       loops: [],
+      branch: job.branchId ?? null,
       detail: null,
     }
   }
@@ -204,8 +217,11 @@ export async function compileResult({ ctx, engine, job, resultText, config, warn
     claim: parsed.claim,
     why: 'compile:operator-result',
     conf: parsed.conf,
-    refs: [job.id],
+    refs: contradiction === null ? [job.id] : [job.id, contradiction.utteranceId],
     loops: [job.loopId],
+    branch: job.branchId ?? null,
+    newConclusion: contradiction !== null,
+    contradiction,
     question: parsed.question ?? '要不要看看结果？',
     detail: [parsed.detail, '', '## Operator 原始报告', text.slice(0, 20_000)].filter(Boolean).join('\n').trim(),
   }

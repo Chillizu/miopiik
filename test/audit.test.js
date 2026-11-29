@@ -8,7 +8,7 @@ import { openStore } from '../host/store.js'
 import { Engine } from '../host/engine.js'
 import { dayOf } from '../host/loops.js'
 import { parseBackstageCommand, registerBackstageCommand } from '../host/commands.js'
-import { collectAuditRows, auditPage } from '../host/audit.js'
+import { collectAuditRows, collectMindRows, auditPage } from '../host/audit.js'
 
 const DAY = 24 * 60 * 60 * 1000
 const T0 = Date.UTC(2026, 10, 1, 10, 0, 0)
@@ -125,7 +125,7 @@ test('auditPage：统一行形状，覆盖账本全部可重建操作', async ()
       'draft.add', 'draft.settle', 'action',
       'inbox.deliver', 'inbox.read', 'inbox.defer',
       'epoch', 'briefing', 'briefing.overnight', 'briefing.hard-break', 'briefing.auto-materials',
-      'fold.propose', 'fold.apply',
+      'fold.propose', 'fold.approve',
     ]) {
       assert.ok(kinds.has(expected), `流水里该有 ${expected}，实际只有：${[...kinds].join('、')}`)
     }
@@ -346,32 +346,25 @@ test('l3：sections 与 text 同一次装配，快照与注入 Mind 的原文同
     assert.ok(l3.generatedAt >= T0)
     // 同文钉死：快照里的 text 就是 prompt.js 每轮注入的那段。
     assert.equal(l3.text, ctx.engine.l3Text())
-    assert.match(l3.text, /## 后台（Ink）/)
+    assert.match(l3.text, /\[简报\] I-1/)
     assert.ok(l3.text.length > 0)
 
-    // 开环：计数行 === sections.loops 总数，且渲染出的前 5 条逐字在原文里。
-    const active = Number(/悬着的事：活跃 (\d+) /u.exec(l3.text)?.[1])
-    assert.equal(active, l3.sections.loops.length)
-    for (const loop of l3.sections.loops.slice(0, 5)) {
-      assert.ok(l3.text.includes(`- [${loop.id}] ${loop.text}`), `${loop.id} 的原文要在 text 里`)
-    }
-    // 收件箱：sections 是完整 claim/question，原文渲染的就是这几条。
+    // sections 保留全量；text 只留 历史 / 需你决定 / 简报 三类事件。
+    assert.equal(l3.sections.loops.length, 2)
+    assert.equal(l3.sections.facts.length, 2)
+    assert.equal(l3.sections.inbox.length, 1)
     for (const item of l3.sections.inbox) {
-      assert.ok(l3.text.includes(item.claim), '收件箱 section 的 claim 要在原文里')
+      assert.ok(l3.text.includes(item.claim), '收件箱的 claim 要进简报的 ID 标签')
       assert.ok(['T0', 'T1', 'T2', 'T3'].includes(item.tier))
     }
-    // 事实（< 8 条）：原文渲染前 4 条，sections 带全部完整 claim。
-    assert.ok(l3.sections.facts.length >= 2 && l3.sections.facts.length < 8)
-    for (const fact of l3.sections.facts.slice(0, 4)) {
-      assert.ok(l3.text.includes(`[${fact.id}] ${fact.claim}`), `${fact.id} 的 claim 要逐字进原文`)
-    }
-    assert.ok(l3.sections.facts.every((fact) => fact.claim.length > 0), 'facts 是全文不是计数')
+    assert.ok(l3.sections.facts.every((fact) => fact.claim.length > 0), 'facts 仍是全文')
+    assert.doesNotMatch(l3.text, /悬着的事|已定结论|## 后台/)
   } finally {
     await ctx.cleanup()
   }
 })
 
-test('l3：事实超过 8 条走计数行，计数 === sections 全长', async () => {
+test('l3：事实不塞进文本，sections 仍保留全量', async () => {
   const ctx = await fixture()
   try {
     for (let index = 1; index <= 9; index += 1) {
@@ -379,10 +372,9 @@ test('l3：事实超过 8 条走计数行，计数 === sections 全长', async (
     }
     await ctx.engine.queue
     const l3 = ctx.engine.backstageSnapshot().l3
-    const counted = Number(/已定结论：(\d+) 条/u.exec(l3.text)?.[1])
-    assert.equal(counted, l3.sections.facts.length, '计数行的数字就是 sections 的全长，不能各说各话')
     assert.equal(l3.sections.facts.length, 9)
     assert.ok(l3.sections.facts.every((fact) => fact.claim.length > 0))
+    assert.doesNotMatch(l3.text, /已定结论/)
   } finally {
     await ctx.cleanup()
   }
@@ -402,6 +394,27 @@ test('collectAuditRows：磁盘文件就是真相，内存状态没看到的行�
     assert.equal(dropped.day, dayOf(T0 + 3 * DAY))
     // 分页纯函数对空输入不炸
     assert.deepEqual(auditPage([], { limit: 10 }), { rows: [], nextCursor: null })
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
+
+test('audit：Ink 自开分支在流水署 Ink，Mind 泳道不冒领；旧分支仍兼容 Mind', async () => {
+  const ctx = await fixture()
+  try {
+    const ink = await ctx.engine.openBranch({ label: 'Ink 分支', summary: 'Ink 维护', premise: '来源真实', createdBy: 'ink' })
+    const old = await ctx.engine.openBranch({ label: '旧分支', summary: '旧记录' })
+    const rows = ctx.engine.auditPage({ limit: 200 }).rows
+    const inkFork = rows.find((row) => row.kind === 'branch.fork' && row.branch === ink.id)
+    const oldFork = rows.find((row) => row.kind === 'branch.fork' && row.branch === old.id)
+    const inkContext = rows.find((row) => row.kind === 'branch.context' && row.branch === ink.id)
+    assert.equal(inkFork.actor, 'ink')
+    assert.equal(inkContext.actor, 'ink')
+    assert.equal(oldFork.actor, 'mind')
+    const mindRows = collectMindRows(ctx.dir)
+    assert.equal(mindRows.some((row) => row.id === ink.id), false, 'Ink 分支不进 Mind 泳道')
+    assert.equal(mindRows.some((row) => row.id === old.id), true, '旧分支仍按旧路径归 Mind')
   } finally {
     await ctx.cleanup()
   }

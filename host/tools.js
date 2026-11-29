@@ -76,6 +76,11 @@ export function registerTools(ctx, engines, operator, services = {}) {
           pointer: { type: 'string', description: 'Where this came from: turn, branch, or fact id.' },
           closureCondition: { type: 'string', description: 'What would close it.' },
           reason: { type: 'string' },
+          intent: {
+            type: 'object',
+            additionalProperties: true,
+            description: 'What is worth trying: { agreed, contract: { goal, deliverables, acceptance, acceptanceSample, boundary, budget } }. Only agreed=true + complete contract may trigger an Ink background trial.',
+          },
         },
         required: ['action'],
         additionalProperties: false,
@@ -139,6 +144,11 @@ export function registerTools(ctx, engines, operator, services = {}) {
           },
           validUntil: { type: 'string', description: 'When this stops being true, if it can expire.' },
           reason: { type: 'string' },
+          intent: {
+            type: 'object',
+            additionalProperties: true,
+            description: 'What is worth trying: { agreed, contract: { goal, deliverables, acceptance, acceptanceSample, boundary, budget } }. Only agreed=true + complete contract may trigger an Ink background trial.',
+          },
         },
         required: ['action'],
         additionalProperties: false,
@@ -181,13 +191,13 @@ export function registerTools(ctx, engines, operator, services = {}) {
     tool({
       name: 'ink_inbox',
       description:
-        "Ink's inbox: things waiting for your attention, already compiled into one-line previews. Three actions are yours — open, read, or push backstage.",
+        "Ink's inbox: one-line previews you can open, mark read, or defer when they don't fit the conversation. Deferred items stay in history and stop appearing in automatic context.",
       parameters: {
         type: 'object',
         properties: {
           action: { type: 'string', enum: ['list', 'open', 'read', 'star', 'unstar', 'defer'] },
           id: { type: 'string', description: 'Inbox item id such as I-1.' },
-          all: { type: 'boolean', description: 'List the whole pending view, not just the top tiers.' },
+          all: { type: 'boolean', description: 'List all unread and deferred items without the preview budget.' },
           zone: { type: 'string', enum: ['unread', 'history', 'starred'], description: 'Which inbox area to list.' },
         },
         required: ['action'],
@@ -208,6 +218,8 @@ export function registerTools(ctx, engines, operator, services = {}) {
               id: entry.item.id,
               tier: ['T0', 'T1', 'T2', 'T3'][entry.tier],
               loop: entry.item.loopId,
+              branch: entry.item.branchId ?? null,
+              blocking: entry.item.blocking,
               status: entry.item.status,
               claim: entry.item.claim,
               question: entry.item.question,
@@ -226,7 +238,7 @@ export function registerTools(ctx, engines, operator, services = {}) {
     tool({
       name: 'ink_dispatch',
       description:
-        'Hand a well-formed piece of work to a background Operator. The contract must be complete: goal, deliverables, acceptance criteria, acceptance sample, boundary, budget. If any is missing this refuses and tells you what is missing — keep talking with the user instead of dispatching on a half-formed picture.',
+        'Directly hand an already defined task the user assigned to you to a background Operator. For a trial that grew out of the conversation, or when the user says they will keep talking while it runs ("你先做着，我继续想"), use ink_branch even if the task is concrete: open with intent for a new branch, intent for an existing branch, and let Ink judge. Do not take that work into the foreground with ink_dispatch. The direct dispatch contract requires goal, deliverables, acceptance criteria, acceptance sample, boundary, and budget.',
       parameters: {
         type: 'object',
         properties: {
@@ -238,7 +250,7 @@ export function registerTools(ctx, engines, operator, services = {}) {
           budget: { type: 'string', description: 'Time/cost budget, stated in the contract.' },
           draft: {
             type: 'boolean',
-            description: 'Exploratory pass: only goal is required, the result stays in the draft area and never reaches the user. Use it when you want to look before committing to a full contract.',
+            description: 'Private exploratory pass for a directly assigned task: only goal is required and the result stays in drafts. A trial the user wants to discuss belongs in ink_branch.',
           },
           branch: {
             type: 'string',
@@ -505,11 +517,11 @@ export function registerTools(ctx, engines, operator, services = {}) {
     tool({
       name: 'ink_branch',
       description:
-        'The fishbone: branches that grew out of a point in this conversation. A branch is not a task — it is "which sentence this work came from". Open one, keep its one-line summary current, and merge it back into the trunk when it has a conclusion.',
+        'The fishbone: branches anchored to the conversation. Use open or intent to hand Ink an idea worth trying; Ink judges it after the turn. This is the default when the user wants to keep discussing while a trial runs: pass intent.agreed=true and the details, then answer the user\'s next question immediately. Keep the one-line branch summary current and merge its conclusion back into the conversation.',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['list', 'open', 'get', 'summary', 'context', 'merge', 'abandon'] },
+          action: { type: 'string', enum: ['list', 'open', 'get', 'summary', 'context', 'intent', 'merge', 'abandon'] },
           id: { type: 'string', description: 'Branch id such as B-1.' },
           label: { type: 'string', description: 'Short name of the thread, as the user would say it.' },
           summary: { type: 'string', description: 'One line: what this branch is after.' },
@@ -531,6 +543,11 @@ export function registerTools(ctx, engines, operator, services = {}) {
             description: 'Fact ids this branch relies on (F-1, …).',
           },
           reason: { type: 'string' },
+          intent: {
+            type: 'object',
+            additionalProperties: true,
+            description: 'Propose the trial in the branch summary. Set intent.agreed=true only when the user explicitly agreed to that trial in their latest message. Ink decides whether to defer, or try and complete the optional contract with goal, deliverables, acceptance, acceptanceSample, boundary, and budget.',
+          },
         },
         required: ['action'],
         additionalProperties: false,
@@ -548,12 +565,17 @@ export function registerTools(ctx, engines, operator, services = {}) {
               quotes: args.quotes,
               facts: args.facts,
               forkedAtTurn: args.forkedAtTurn,
+              intent: args.intent ?? null,
             })
             return { branch }
           }
           case 'get': {
             if (typeof args.id !== 'string') throw new Error('get 需要 id')
             return engine.branchSlice(args.id)
+          }
+          case 'intent': {
+            if (typeof args.id !== 'string') throw new Error('intent 需要 id')
+            return { branch: await engine.updateBranchIntent(args.id, args.intent ?? null) }
           }
           case 'context': {
             if (typeof args.id !== 'string') throw new Error('context 需要 id')
@@ -601,8 +623,14 @@ export function registerTools(ctx, engines, operator, services = {}) {
       async execute(args, exec) {
         const engine = engineFor(exec)
         switch (args.action) {
-          case 'propose':
-            return { proposal: await engine.proposeFold({ archive: args.archive ?? null }) }
+          case 'propose': {
+            // 提案时的会话边界：之后进入的回合不能被这次折叠误收。
+            const nodes = exec.agent?.session?.surface?.nodes ?? []
+            const boundary = nodes.length >= 2
+              ? { startSeq: nodes[0], endSeq: nodes[nodes.length - 1] }
+              : null
+            return { proposal: await engine.proposeFold({ archive: args.archive ?? null, boundary }) }
+          }
           case 'list':
             return { proposals: engine.listFolds() }
           case 'review': {
@@ -613,61 +641,28 @@ export function registerTools(ctx, engines, operator, services = {}) {
           case 'approve': {
             const id = args.id ?? engine.pendingFold()?.id
             if (typeof id !== 'string') throw new Error('没有待验收的提案')
-            // 压缩服务只能通过 preset 注册表按 agent 解析（ctx.get / agent.ctx.get 都拿不到）。
-            let compaction = null
-            try {
-              compaction = ctx.get('agentPresets')?.serviceFor?.(exec.agent, 'compaction') ?? null
-            } catch {
-              compaction = null
-            }
+            // 只记「批准」；宿主没有「应用已审档案」的契约时，上下文保持原样。
             const approved = await engine.settleFold(id, {
               approve: true,
               archive: args.archive ?? null,
             })
-            if (compaction === null || typeof compaction.compactRegion !== 'function') {
-              return { ...approved, contextReplaced: false, reason: 'no-compaction-service' }
+            try {
+              await engine.recordAction({
+                action: '折叠批准',
+                target: id,
+                result: '宿主未应用：当前 compaction 契约不接受已审档案',
+                refs: [id],
+              })
+            } catch {
+              /* 动作笔记是增量，失败不影响批准 */
             }
-            // 回合中间不能切：compactRegion 要求边界是完整回合。排到下一个 turn/end 再替换。
-            const agent = exec.agent
-            const targetSession = agent?.session
-            let done = false
-            // turn/end 是**会话事件**，不是 Cordis 事件；必须从 session/event 里筛。
-            const off = ctx.on('session/event', async (session, event) => {
-              if (done) return
-              if (event?.type !== 'turn/end') return
-              if (targetSession !== undefined && session?.id !== targetSession.id) return
-              done = true
-              try {
-                off?.()
-              } catch {
-                /* 已卸载 */
-              }
-              try {
-                const nodes = agent?.session?.surface?.nodes ?? []
-                if (nodes.length < 2) {
-                  await engine.markFoldReplaced(id, null, 'surface-too-short')
-                  return
-                }
-                const result = await compaction.compactRegion(nodes[0], nodes[nodes.length - 1], {
-                  session: agent.session,
-                  options: agent.options ?? {},
-                })
-                const seq = Number(result?.sourceEventSeq ?? result?.seq ?? 0) || null
-                await engine.markFoldReplaced(id, seq, seq === null ? 'no-seq-returned' : null)
-              } catch (error) {
-                try {
-                  ctx.logger?.('miopiik-dsh')?.warn?.(`折叠替换失败：${String(error?.message ?? error).slice(0, 120)}`)
-                } catch {
-                  /* 日志不可用 */
-                }
-                await engine.markFoldReplaced(id, null, String(error?.message ?? error).slice(0, 200))
-              }
-            })
             return {
               ...approved,
               contextReplaced: false,
-              reason: 'scheduled-after-turn',
-              note: '上下文替换已排到本回合结束（回合中间切会切断步骤）。',
+              reason: 'host-no-approved-archive-contract',
+              pending: '上下文未替换：已审档案保留在提案里，原上下文继续有效。',
+              boundary: approved.proposal?.boundary ?? null,
+              requires: '宿主需提供「应用已审档案」的契约；当前 dsh-compaction-basic.compactRegion(start, end, agent, signal) 在 open turn 内自行 summarize，不能接收 Mind 审过的 archive。',
             }
           }
           case 'reject': {

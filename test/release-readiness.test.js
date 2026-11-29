@@ -31,7 +31,7 @@ test('发布检查：单包可以独立打包，且 tarball 覆盖全部运行�
   assert.equal(report.package.tarball.startsWith('miopiik-iui'), false, '不应打包出 IUI 包')
 })
 
-test('版本策略：0.1.x 稳定版，可发布且不依赖 IUI', () => {
+test('版本策略：0.x 稳定版，可发布且不依赖 IUI', () => {
   assert.match(manifest.version, /^0\.\d+\.\d+$/u, '应为稳定版 semver')
   assert.match(manifest.version, /^0\.\d+\.\d+$/u, 'Agent 应为稳定版本号（不带 -rc）')
   assert.equal(manifest.private, undefined, '不应标记 private')

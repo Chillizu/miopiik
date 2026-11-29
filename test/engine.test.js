@@ -45,7 +45,7 @@ test('观测：只收用户真人消息与助手最终消息，append-only', asy
   }
 })
 
-test('开环：登记、L3 可见、闭合后消失，且跨回放存活', async () => {
+test('开环：登记、进 sections、闭合后消失，且跨回放存活', async () => {
   const ctx = await fixture()
   try {
     const loop = await ctx.engine.addLoop({
@@ -54,10 +54,13 @@ test('开环：登记、L3 可见、闭合后消失，且跨回放存活', async
       closureCondition: '定下展示规则',
     })
     assert.equal(loop.id, 'L-1')
-    assert.match(ctx.engine.l3Text(), /展示时机还没定/)
+    let snapshot = ctx.engine.assembleL3()
+    assert.ok(snapshot.sections.loops.some((entry) => entry.text === '展示时机还没定'))
+    assert.doesNotMatch(snapshot.text, /展示时机还没定/, '开环留在账本/sections，不塞进 L3 文本')
 
     await ctx.engine.closeLoop('L-1', { reason: '已定' })
-    assert.doesNotMatch(ctx.engine.l3Text(), /展示时机还没定/)
+    snapshot = ctx.engine.assembleL3()
+    assert.equal(snapshot.sections.loops.length, 0)
 
     const reopened = await openStore(ctx.dir, 'session-1')
     assert.equal(reopened.state.loops.get('L-1').status, 'closed')
@@ -83,7 +86,8 @@ test('老化→休眠→投递预览：结尾是开环改写的疑问句，且�
     await ctx.engine.finishTurn(3)
     view = ctx.engine.inboxView()
     assert.equal(view.previews.length, 1, '同一开环只投递一条待读预览')
-    assert.match(ctx.engine.l3Text(), /收件箱待读/)
+    assert.match(ctx.engine.l3Text(), /\[简报\] I-1[^\n]*→ [^\n]*[？?]/)
+    assert.doesNotMatch(ctx.engine.l3Text(), /\[需你决定\]/)
 
     const reopened = await openStore(ctx.dir, 'session-1')
     assert.equal(reopened.state.inbox.size, 1)
@@ -225,11 +229,11 @@ test('交接简报：Mind 写、Ink 存；隔夜后在 L3 顶部出现（开工�
     // 当天：L3 不该出现简报（简报是给明天的自己）
     assert.doesNotMatch(ctx.engine.l3Text(), /交接简报/)
 
-    // 隔夜：L3 顶部出现简报与「下步」
+    // 隔夜：L3 顶部出现一行历史
     ctx.advance(DAY)
     const l3 = ctx.engine.l3Text()
-    assert.match(l3, /交接简报/)
-    assert.match(l3, /下步（你昨天想的）：想先聊展示时机/)
+    assert.match(l3, /\[历史\] 交接简报/)
+    assert.match(l3, /想先聊展示时机/)
   } finally {
     await ctx.cleanup()
   }
@@ -324,7 +328,7 @@ test('无损存储：观测文本不按 4000 字截断', async () => {
   }
 })
 
-test('L3：收件箱预览带结尾问题，顺序为简报→收件箱→开环', async () => {
+test('L3：隔夜交接在普通收件箱预览之前，普通预览保留接话问题', async () => {
   const ctx = await fixture()
   try {
     await ctx.engine.saveBriefing({ progress: '推进了一点', next: '想先聊展示' })
@@ -341,10 +345,11 @@ test('L3：收件箱预览带结尾问题，顺序为简报→收件箱→开环
     })
     const l3 = ctx.engine.l3Text()
     assert.match(l3, /→ 要不要看？/)
-    const iBrief = l3.indexOf('交接简报')
-    const iInbox = l3.indexOf('收件箱待读')
-    const iLoops = l3.indexOf('悬着的事：活跃')
-    assert.ok(iBrief < iInbox && iInbox < iLoops, `顺序不对：${iBrief}/${iInbox}/${iLoops}`)
+    const iHistory = l3.indexOf('[历史]')
+    const iPreview = l3.indexOf('[简报] I-1')
+    assert.ok(iHistory >= 0 && iPreview > iHistory, `历史应在简报预览之前：${iHistory}/${iPreview}`)
+    assert.doesNotMatch(l3, /\[需你决定\]/)
+    assert.doesNotMatch(l3, /悬着的事|收件箱待读/)
   } finally {
     await ctx.cleanup()
   }
@@ -394,9 +399,9 @@ test('简报：超过一屏拒绝；隔夜更新追加且不覆盖原句；L3 �
     await ctx.engine.appendBriefingUpdate('凌晨 Operator 跑完了，结论在 I-1')
     ctx.advance(DAY)
     const l3 = ctx.engine.l3Text()
-    assert.match(l3, /交接简报/)
+    assert.match(l3, /\[历史\] 交接简报/)
     assert.match(l3, /隔夜更新：凌晨 Operator 跑完了/)
-    assert.match(l3, /下步（你昨天想的）：补草稿区/)
+    assert.match(l3, /补草稿区/)
   } finally {
     await ctx.cleanup()
   }
@@ -412,7 +417,7 @@ test('硬断：跨天但没有收工简报时，L3 要求先承认断点', async
     await ctx.engine.queue
     ctx.advance(DAY)
     const l3 = ctx.engine.l3Text()
-    assert.match(l3, /没有收工简报——先承认断点/)
+    assert.match(l3, /没有收工简报/)
   } finally {
     await ctx.cleanup()
   }
@@ -496,9 +501,9 @@ test('硬断事后折叠：跨天无简报时自动整理盘外素材，并在 L
     assert.match(materials.loops, new RegExp(loop.id))
 
     const l3 = ctx.engine.l3Text()
-    assert.match(l3, /没有收工简报——先承认断点/)
-    assert.match(l3, /盘外素材·推进：好，明天见/)
-    assert.match(l3, /盘外素材·悬着/)
+    assert.match(l3, /没有收工简报/)
+    assert.match(l3, /盘外素材：好，明天见/)
+    assert.doesNotMatch(l3, /盘外素材·悬着/)
   } finally {
     await ctx.cleanup()
   }
@@ -596,7 +601,7 @@ test('收工信号：用户道别 → 下一轮 L3 提醒写交接；写了简�
     const l3 = ctx.engine.l3Text()
     assert.match(l3, /这次对话像是在收工/)
     assert.match(l3, /先这样，明天再说/)
-    assert.match(l3, /ink_brief save/)
+    assert.match(l3, /要写交接吗/)
 
     await ctx.engine.saveBriefing({ progress: '做完了分支切片', next: '接着做草稿态派发' })
     assert.doesNotMatch(ctx.engine.l3Text(), /这次对话像是在收工/)
@@ -744,9 +749,9 @@ test('对话编译静默落账：applyConversationCompile 直接写事实与开�
     assert.equal(activeLoopList.length, 2)
     assert.equal(ctx.engine.state.loops.get(existingLoop.id).suggestedClose, true, '仅标疑似已解，不越权闭合')
 
-    const l3 = ctx.engine.l3Text()
-    assert.match(l3, /（Ink 提示：看似已解）/)
-    assert.match(l3, /已定结论：\[F-2\] 模型默认继承会话，也可单独配置/)
+    const snapshot = ctx.engine.assembleL3()
+    assert.ok(snapshot.sections.facts.some((fact) => fact.claim === '模型默认继承会话，也可单独配置'))
+    assert.doesNotMatch(snapshot.text, /已定结论|Ink 提示/)
   } finally {
     await ctx.cleanup()
   }
@@ -780,6 +785,9 @@ test('低置信闸门：conf=low 的结论不落事实卡，逐条投收件箱�
     assert.equal(view.previews.length, 2, '每条低置信结论一条待读预览')
     assert.ok(view.previews.every((entry) => entry.item.claim.startsWith('后台整理出一条没把握的结论：')))
     assert.ok(view.previews.every((entry) => entry.item.question === '要不要立为已定结论？'))
+    const l3 = ctx.engine.l3Text()
+    assert.match(l3, /\[简报\].*后台整理出一条没把握的结论/u)
+    assert.doesNotMatch(l3, /\[需你决定\]/u)
 
     // 流水里低置信投递行留痕可查：kind 与 why 可辨
     const trace = ctx.engine.state.notes.filter((entry) => entry.why === 'compile:low-confidence')

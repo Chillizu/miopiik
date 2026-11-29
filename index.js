@@ -21,6 +21,7 @@ import { createOperator } from './host/operator.js'
 import { registerBackstageCommand } from './host/commands.js'
 import { DEFAULTS } from './host/config-defaults.js'
 import { registerTools } from './host/tools.js'
+import { dispatchDueInspections, dispatchDueTrials } from './host/trials.js'
 
 // cordis 读模块的 Config 导出做配置校验（runtime.Config）；DSH settings 服务
 // 由此自动识别 4 个 volatile 字段，改 cordis.patch.yml 后免重启热生效。
@@ -33,6 +34,22 @@ export function apply(ctx, config) {
   const stateRoot = String(config?.stateRoot ?? DEFAULTS.stateRoot)
   const engines = new Map()
   const idleTimers = new Map()
+  const trialBusy = new Set()
+
+  // 意图判定可能由 compileConversation 异步产出；turn/end 之后统一经这里调度，
+  // 不等整个 Operator 任务，也不重复派发。
+  const scheduleTrialDispatch = (agent, engine, sessionId) => {
+    if (agent === undefined || engine === undefined || trialBusy.has(sessionId)) return
+    trialBusy.add(sessionId)
+    void engine.queue
+      .then(async () => {
+        if (engines.get(sessionId) !== engine || !isRootSession(agent)) return
+        await dispatchDueTrials({ agent, engine, operator })
+        await dispatchDueInspections({ agent, engine, operator })
+      })
+      .catch((error) => warn(`试做派发失败：${error?.message ?? error}`))
+      .finally(() => trialBusy.delete(sessionId))
+  }
 
   const warn = (message) => {
     try {
@@ -62,7 +79,12 @@ export function apply(ctx, config) {
     }
   }
 
-  const initializing = new Set()
+  const initializing = new Map()
+
+  const observeSessionEvent = (engine, event, agent, sessionId) => {
+    engine.observe(event)
+    if (event?.type === 'turn/end') scheduleTrialDispatch(agent, engine, sessionId)
+  }
 
   const initAgent = async (agent) => {
     const sessionId = String(agent.session.id)
@@ -83,14 +105,24 @@ export function apply(ctx, config) {
         // 老版本没有 per-agent 工具面时忽略。
       }
       if (engines.has(sessionId) || initializing.has(sessionId)) return
-      initializing.add(sessionId)
+      const pending = { session: agent.session, events: [] }
+      initializing.set(sessionId, pending)
       try {
         // 账本按会话隔离：<工作区>/.dsh/miopiik/sessions/<sessionId>/
         // 只有事实卡在工作区级共享（<工作区>/.dsh/miopiik/shared/）。
         const workspaceRoot = join(cwdOf(agent.session), stateRoot)
         const store = await openStore(join(workspaceRoot, 'sessions', sessionId), sessionId, { workspaceRoot })
-        const engine = new Engine({ store, sessionId, config, ctx, warn })
+        if (initializing.get(sessionId) !== pending) return
+        const engine = new Engine({
+          store, sessionId, config, ctx, warn,
+          modelHint: () => agent.model?.current?.(),
+        })
         engines.set(sessionId, engine)
+        // Ink 明确判 try 后（compile 异步完成）再触发一次；宿主会复核证据与防过期。
+        engine.onTrialVerdict = () => scheduleTrialDispatch(agent, engine, sessionId)
+        engine.onInspection = () => scheduleTrialDispatch(agent, engine, sessionId)
+        // 账本打开期间宿主可能已开始第一轮。按原顺序接回回合边界和用户消息。
+        for (const event of pending.events) observeSessionEvent(engine, event, agent, sessionId)
         // 空闲检查：只投「要不要我先跑一版草稿？」的提议；默认开、30 分钟阈值，读了配置才动。
         const idleTimer = setInterval(() => {
           void engine.checkIdle().catch(() => undefined)
@@ -100,7 +132,7 @@ export function apply(ctx, config) {
         // 跨天断点检测（SPEC §5.2）：启动时补一次，L3 当天会提醒承认断点。
         void engine.detectGap().catch(() => undefined)
       } finally {
-        initializing.delete(sessionId)
+        if (initializing.get(sessionId) === pending) initializing.delete(sessionId)
       }
     } catch (error) {
       warn(`无法为会话 ${sessionId} 打开 Ink 账本：${error?.message ?? error}`)
@@ -127,6 +159,7 @@ export function apply(ctx, config) {
   ctx.on('agent/disposed', ({ agent }) => {
     try {
       const sessionId = String(agent.session.id)
+      if (initializing.get(sessionId)?.session === agent.session) initializing.delete(sessionId)
       const idleTimer = idleTimers.get(sessionId)
       if (idleTimer !== undefined) clearInterval(idleTimer)
       idleTimers.delete(sessionId)
@@ -136,9 +169,24 @@ export function apply(ctx, config) {
     }
   })
 
+  const agentForSession = (sessionId) => {
+    try {
+      return (ctx.get('agents')?.list?.() ?? []).find((agent) => String(agent?.session?.id) === sessionId)
+    } catch {
+      return undefined
+    }
+  }
+
   ctx.on('session/event', (session, event) => {
-    const engine = engines.get(String(session.id))
-    if (engine !== undefined) engine.observe(event)
+    const sessionId = String(session.id)
+    const engine = engines.get(sessionId)
+    if (engine !== undefined) {
+      const agent = event?.type === 'turn/end' ? agentForSession(sessionId) : undefined
+      observeSessionEvent(engine, event, agent, sessionId)
+      return
+    }
+    const pending = initializing.get(sessionId)
+    if (pending?.session === session) pending.events.push(event)
   })
 
   // 客户端数据面：session projection（Host 计算，wire 到浏览器；不经过模型）
