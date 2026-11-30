@@ -1,10 +1,10 @@
-# MiOpIIk Agent
+# MiOpIIk Agent · DSH 后台任务与对话记忆
 
 <img src="icon.svg" width="96" alt="MiOpIIk Agent 图标">
 
 **Version 0.3.1**（正式版） · 简体中文 · [English](README.md)
 
-MiOpIIk Agent（`miopiik-dsh`）是 DeepSeek Harness（DSH）Web 的宿主插件。它让对话与后台工作可以并行。
+MiOpIIk Agent（`miopiik-dsh`）为 DeepSeek Harness（DSH）Web 提供后台任务和对话记忆。你可以继续讨论界面设计，同时让 Operator 在后台核查项目文件。结果会在谈到相关问题时带回同一段对话。
 
 - **Mind** 与用户对话，在相关话题中带回后台结果。
 - **Ink** 维护上下文、决定和未结事项，协调后台试做与只读核验。

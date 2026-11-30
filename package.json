@@ -2,7 +2,7 @@
   "name": "miopiik-dsh",
   "version": "0.3.1",
   "type": "module",
-  "description": "MiOpIIk Agent for DeepSeek Harness — Mind / Ink / Operator: conversation and background action as two timelines over one log.",
+  "description": "MiOpIIk Agent adds background tasks, conversation memory, and reviewable results to DeepSeek Harness (DSH) Web.",
   "license": "MIT",
   "main": "index.js",
   "engines": {
@@ -47,7 +47,9 @@
     "deepseek-harness",
     "miopiik",
     "agent",
-    "intelligence-ui"
+    "background-tasks",
+    "conversation-memory",
+    "agent-orchestration"
   ],
   "repository": {
     "type": "git",

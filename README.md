@@ -1,10 +1,10 @@
-# MiOpIIk Agent
+# MiOpIIk Agent for DeepSeek Harness
 
 <img src="icon.svg" width="96" alt="MiOpIIk Agent icon">
 
 **Version 0.3.1** (stable) · English · [简体中文](README.zh-CN.md)
 
-MiOpIIk Agent (`miopiik-dsh`) is a host plugin for DeepSeek Harness (DSH) Web. It keeps conversation and background work connected.
+MiOpIIk Agent (`miopiik-dsh`) brings background tasks and conversation memory to DeepSeek Harness (DSH) Web. Keep discussing an interface while an Operator checks existing project files in the background. The result comes back to the same conversation when it is relevant.
 
 - **Mind** talks with you and brings relevant results back into the conversation.
 - **Ink** keeps context, decisions, and open questions, and coordinates background trials and read-only checks.
