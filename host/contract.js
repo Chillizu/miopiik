@@ -17,10 +17,11 @@ export const CONTRACT_FIELDS = Object.freeze([
 
 /** 返回 { ok, missing } —— missing 是中文缺失清单，直接给 Mind 看。 */
 export function validateContract(input) {
-  const missing = CONTRACT_FIELDS.filter(([key]) => {
+  const missing = []
+  for (const [key, label] of CONTRACT_FIELDS) {
     const value = input?.[key]
-    return typeof value !== 'string' || value.trim() === ''
-  }).map(([, label]) => label)
+    if (typeof value !== 'string' || value.trim() === '') missing.push(label)
+  }
   return { ok: missing.length === 0, missing }
 }
 
