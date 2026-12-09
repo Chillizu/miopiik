@@ -1,0 +1,602 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MiOpIIk · 上下文怎么流动</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #080b11;
+    --surface: #0f1520;
+    --surface2: #0b111a;
+    --border: #243042;
+    --text: #e6edf3;
+    --muted: #8b98a9;
+    --accent: #4f8cff;
+    --amber: #f0b429;
+    --green: #3fb950;
+    --violet: #a371f7;
+    --danger: #f85149;
+    --gray: #6e7b8f;
+    --shadow: 0 22px 70px rgba(0, 0, 0, 0.5);
+    --grid: rgba(79, 140, 255, 0.055);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background:
+      radial-gradient(1100px 520px at 8% -10%, rgba(79, 140, 255, 0.18), transparent 58%),
+      radial-gradient(900px 460px at 100% 0%, rgba(163, 113, 247, 0.11), transparent 58%),
+      var(--bg);
+    color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+    line-height: 1.45;
+    min-height: 100vh;
+  }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .page { max-width: 1480px; margin: 0 auto; padding: 16px 22px 18px; }
+  .top { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 10px; }
+  .brand { display: flex; gap: 10px; align-items: flex-start; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); margin-top: 8px; box-shadow: 0 0 0 4px rgba(79,140,255,.12); flex: none; }
+  .eyebrow { font-size: 10px; letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
+  h1 { margin: 2px 0 3px; font-size: clamp(20px, 2.3vw, 28px); letter-spacing: -.03em; line-height: 1.1; }
+  .lede { margin: 0; color: var(--muted); font-size: 11.5px; }
+  .controls { display: flex; align-items: center; gap: 8px; flex: none; }
+  .btn { border: 1px solid var(--border); background: var(--surface); color: var(--text); border-radius: 999px; padding: 7px 12px; font: inherit; font-size: 11px; cursor: pointer; }
+  .btn:hover { border-color: var(--accent); }
+  .btn.primary { border: 0; background: linear-gradient(135deg, #4f8cff, #6d6bff); color: #fff; font-weight: 650; box-shadow: 0 6px 18px rgba(79,140,255,.28); }
+  .stage {
+    position: relative;
+    display: grid;
+    grid-template-columns: 250px minmax(0, 1fr) 300px;
+    gap: 54px;
+    align-items: start;
+    padding: 14px 6px 8px;
+    min-height: 610px;
+  }
+  .wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 0; overflow: visible; }
+  .wire { fill: none; stroke: var(--border); stroke-width: 2; opacity: .55; transition: opacity .18s ease, stroke-width .18s ease; }
+  .wire.active { opacity: 1; stroke-width: 3; filter: drop-shadow(0 0 5px rgba(79, 140, 255, 0.35)); }
+  .col { position: relative; z-index: 1; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+  .col-head { font-size: 9px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); padding: 0 2px 2px; }
+  .card {
+    position: relative;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+    padding: 9px 11px;
+    transition: border-color .18s ease, background .18s ease, box-shadow .18s ease, opacity .18s ease;
+  }
+  .card.active { border-color: var(--accent); background: #111b2b; box-shadow: 0 0 0 2px rgba(79,140,255,.16), 0 8px 26px rgba(0,0,0,.25); }
+  .card.dim { opacity: .55; }
+  .card .kicker { font-size: 9px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin-bottom: 3px; }
+  .card h3 { margin: 0 0 3px; font-size: 13.5px; letter-spacing: -.01em; }
+  .card p { margin: 0; color: var(--muted); font-size: 10.5px; }
+  .card .tag { display: inline-flex; align-items: center; gap: 4px; font-size: 8.5px; border: 1px solid currentColor; border-radius: 999px; padding: 1px 6px; color: var(--muted); }
+  .tag.green { color: var(--green); }
+  .tag.amber { color: var(--amber); }
+  .tag.red { color: var(--danger); }
+  .tag.violet { color: var(--violet); }
+  .tag.accent { color: var(--accent); }
+  .src { border-left: 3px solid var(--border); }
+  .src.user { border-left-color: var(--green); }
+  .src.ledger { border-left-color: var(--violet); }
+  .src.inkctx { border-left-color: var(--amber); }
+  .src.operator { border-left-color: var(--accent); }
+  .src.l5 { border-left-color: var(--gray); border-style: dashed; }
+  .stack-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 6px; border-radius: 6px; }
+  .stack-head b { font-size: 10px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+  .stack-head span { font-size: 9px; color: var(--muted); }
+  .req { border-left: 3px solid var(--border); }
+  .req.l0 { border-left-color: var(--accent); }
+  .req.history { border-left-color: var(--green); }
+  .req.l4 { border-left-color: var(--green); }
+  .req.l3 { border-left-color: var(--amber); }
+  .req.assistant { border-left-color: var(--gray); }
+  .l3-rows { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; }
+  .l3-row { display: grid; grid-template-columns: 64px 1fr; gap: 7px; align-items: start; padding: 5px 7px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface2); }
+  .l3-row .type { font-size: 8.5px; color: var(--amber); padding-top: 2px; white-space: nowrap; }
+  .l3-row .body { font-size: 9.5px; color: var(--text); line-height: 1.6; }
+  .l3-row .body em { color: var(--muted); font-style: normal; }
+  .idchip { display: inline-flex; align-items: center; gap: 3px; border: 1px solid var(--border); background: var(--surface); color: var(--text); border-radius: 5px; padding: 0 4px; font: inherit; font-size: 9px; line-height: 16px; cursor: pointer; margin: 0 2px 2px 0; }
+  .idchip b { color: var(--accent); font-weight: 650; }
+  .idchip:hover { border-color: var(--accent); }
+  .idchip.hot { border-color: var(--amber); box-shadow: 0 0 0 2px rgba(240,180,41,.14); }
+  .history-line { display: flex; gap: 6px; align-items: baseline; font-size: 9.5px; color: var(--muted); }
+  .history-line b { color: var(--text); font-weight: 550; }
+  .loop { margin-top: 5px; color: var(--muted); font-size: 8.5px; letter-spacing: .02em; }
+  .inkstack { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; }
+  .seg { display: grid; grid-template-columns: 48px 1fr; gap: 7px; align-items: start; padding: 6px 7px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface2); font-size: 9.5px; }
+  .seg.dialog { border-left: 3px solid var(--accent); }
+  .seg.op { border-left: 3px solid var(--amber); }
+  .seg.understand { border-left: 3px solid var(--green); }
+  .seg .lab { color: var(--muted); font-size: 8.5px; padding-top: 1px; }
+  .seg .txt { color: var(--text); }
+  .seg.compress { animation: compressPulse 1.2s ease; }
+  @keyframes compressPulse {
+    0% { border-color: var(--border); }
+    50% { border-color: var(--amber); background: rgba(240,180,41,.08); }
+    100% { border-color: var(--border); }
+  }
+  .cache { display: flex; flex-direction: column; gap: 3px; }
+  .cache-seg { display: grid; grid-template-columns: 54px 1fr 44px; gap: 6px; align-items: center; padding: 4px 6px; border-radius: 5px; font-size: 8.5px; color: var(--muted); border: 1px solid transparent; }
+  .cache-seg .bar { height: 5px; border-radius: 3px; background: var(--border); }
+  .cache-seg.stable .bar { background: var(--green); opacity: .7; }
+  .cache-seg.tail .bar { background: var(--amber); opacity: .8; }
+  .cache-seg.new .bar { background: var(--gray); opacity: .6; }
+  .cache-seg.active { border-color: var(--accent); background: rgba(79,140,255,.06); }
+  .legend { display: flex; flex-wrap: wrap; gap: 5px; }
+  .note { border: 1px solid var(--border); border-radius: 10px; background: var(--surface2); padding: 9px 10px; }
+  .note h4 { margin: 0 0 4px; font-size: 11px; }
+  .note p { margin: 0 0 4px; color: var(--muted); font-size: 9.5px; line-height: 1.55; }
+  .note p:last-child { margin-bottom: 0; }
+  .note .path { color: var(--text); font-size: 9px; }
+  .foot { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 7px; color: var(--muted); font-size: 9px; }
+  .foot b { color: var(--text); font-weight: 550; }
+  .timeline { margin-top: 8px; border: 1px solid var(--border); border-radius: 14px; background: rgba(15,21,32,.86); padding: 8px 10px 9px; }
+  .tl-track { display: grid; grid-template-columns: repeat(10, 1fr); gap: 4px; }
+  .tl-step { border: 1px solid var(--border); background: var(--surface2); color: var(--muted); border-radius: 6px; padding: 5px 4px; font: inherit; font-size: 8.5px; cursor: pointer; text-align: center; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .tl-step.bg { border-bottom: 2px solid var(--amber); }
+  .tl-step.fg { border-bottom: 2px solid var(--accent); }
+  .tl-step.async { border-style: dashed; border-bottom: 2px solid var(--gray); }
+  .tl-step:hover { border-color: var(--accent); color: var(--text); }
+  .tl-step.active { border-color: var(--accent); color: var(--text); background: rgba(79,140,255,.12); }
+  .stack-head.active { color: var(--green); background: rgba(63, 185, 80, 0.08); }
+  .stack-head.active b { color: var(--green); }
+  .hint { display: flex; align-items: center; gap: 5px; margin-top: 4px; color: var(--muted); font-size: 8.5px; opacity: .7; }
+  .hint .pulse { width: 5px; height: 5px; border-radius: 50%; background: var(--green); animation: pulse 1.6s infinite; }
+  .hint.active { color: var(--text); opacity: 1; }
+  @keyframes pulse { 0%,100% { opacity: .3; } 50% { opacity: 1; } }
+  .async { border: 1px dashed var(--border); border-radius: 10px; background: var(--surface2); padding: 7px 9px; margin-top: 2px; }
+  .async.active { border-color: var(--amber); }
+  .async-head { font-size: 8.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin-bottom: 5px; }
+  .async-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+  .async-chips span { font-size: 8.5px; border: 1px dashed var(--border); border-radius: 999px; padding: 2px 7px; color: var(--muted); }
+  .async.active .async-chips span { border-color: var(--amber); color: var(--text); }
+  .tl-bar { height: 2px; border-radius: 2px; background: var(--border); margin-top: 7px; overflow: hidden; }
+  .tl-fill { height: 100%; width: 0; background: linear-gradient(90deg, #4f8cff, #6d6bff); transition: width .35s ease; }
+  .status { font-size: 9px; color: var(--muted); }
+  .trace { position: fixed; right: 24px; bottom: 118px; width: 300px; z-index: 20; border: 1px solid var(--border); border-radius: 12px; background: rgba(13,19,29,.97); box-shadow: var(--shadow); padding: 10px 11px; display: none; }
+  .trace.show { display: block; }
+  .trace h4 { margin: 0 0 4px; font-size: 12px; }
+  .trace p { margin: 0 0 4px; font-size: 9.5px; color: var(--muted); }
+  .trace .x { position: absolute; top: 6px; right: 8px; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
+  .trace .chain { color: var(--text); font-size: 9px; }
+  @media (max-width: 1180px) {
+    .stage { grid-template-columns: 220px minmax(0, 1fr); gap: 34px; }
+    .side { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .wires { display: none; }
+  }
+  @media (max-width: 760px) {
+    .page { padding: 10px; }
+    .top { flex-direction: column; }
+    .stage { grid-template-columns: 1fr; gap: 12px; min-height: 0; }
+    .side { grid-template-columns: 1fr; }
+    .tl-track { grid-template-columns: repeat(5, 1fr); }
+    .trace { right: 10px; left: 10px; width: auto; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="top">
+    <div class="brand">
+      <span class="dot"></span>
+      <div>
+        <div class="eyebrow">MiOpIIk · Context Flow</div>
+        <h1>一次对话前后，上下文怎么交错</h1>
+        <p class="lede">左边是来源，中间是 Mind 的请求堆栈，右边是 Ink 的上下文与缓存。前台同步、后台异步两条道；L3 尽量提前装配，来不及就用最近完成的快照，首轮无快照现算。设计示意，不是实时会话数据。</p>
+      </div>
+    </div>
+    <div class="controls">
+      <span id="status" class="status" aria-live="polite">第 1 / 12 步</span>
+      <button id="play" class="btn primary" type="button">暂停</button>
+      <button id="replay" class="btn" type="button">重播</button>
+    </div>
+  </header>
+
+  <main class="stage" id="stage">
+    <svg class="wires" id="wires" aria-hidden="true"></svg>
+
+    <section class="col sources" aria-label="上下文来源">
+      <div class="col-head">来源</div>
+
+      <div class="card src user" data-node="user">
+        <div class="kicker">外部</div>
+        <h3>用户</h3>
+        <p>只跟 Mind 说话；Ink / Operator 不面向用户。</p>
+      </div>
+
+      <div class="card src ledger" data-node="ledger">
+        <div class="kicker">source of truth</div>
+        <h3>Ink 账本</h3>
+        <p>JSONL 全量：observations / loops / facts / inbox / jobs / branches。</p>
+      </div>
+
+      <div class="card src inkctx" data-node="inkctx">
+        <div class="kicker">Ink 自己的上下文</div>
+        <h3>对话段 / 操作段</h3>
+        <p>交替叠放；每批操作立即压成一段，账本仍可追溯。</p>
+      </div>
+
+      <div class="card src operator" data-node="operator">
+        <div class="kicker">子会话</div>
+        <h3>Operator</h3>
+        <p>只拿六要素契约 + 分支切片；结果回 Ink。</p>
+      </div>
+
+      <div class="card src l5" data-node="l5">
+        <div class="kicker">按需</div>
+        <h3>L5 工具结果</h3>
+        <p>不在请求里；调用时才进。实时返回；长工具后台化，Mind 不阻塞。</p>
+      </div>
+    </section>
+
+    <section class="col request" aria-label="一次 AI 请求">
+      <div class="stack-head" data-node="gate"><b>前台 · 同步</b><span>入口：用最近完成快照；首轮无快照现算</span></div>
+
+      <div class="card req l0" data-node="L0">
+        <div class="kicker">稳定前缀</div>
+        <h3>L0 · 系统提示词</h3>
+        <p>章程 + 工具面；不随对话变。</p>
+        <span class="tag green">cache hit</span>
+      </div>
+
+      <div class="card req history" data-node="L1L2">
+        <div class="kicker">对话历史</div>
+        <h3>L1 折叠档案 + L2 最近对话</h3>
+        <div class="history-line"><b>L1</b><span>DSH compaction 产出的旧叙事</span></div>
+        <div class="history-line"><b>L2</b><span>最近几轮 user / assistant 原话</span></div>
+      </div>
+
+      <div class="card req l4" data-node="L4">
+        <div class="kicker">本轮输入</div>
+        <h3>L4 · 用户消息</h3>
+        <p>「把 L3 改成三段，ID 要带标签。」</p>
+      </div>
+
+      <div class="card req l3" data-node="L3">
+        <div class="kicker">runtime-context · 消息尾部 · 最近完成快照 / 首轮现算</div>
+        <h3>L3 · 后台索引</h3>
+        <div class="l3-rows">
+          <div class="l3-row"><span class="type">历史</span><span class="body"><em>仅跨天/硬断：</em>上次停在第 45 轮，无断点</span></div>
+          <div class="l3-row"><span class="type">需你决定</span><span class="body"><button class="idchip" data-id="D-3"><b>D-3</b>「合并 B-2？」</button> 默认合并；不答先挂着</span></div>
+          <div class="l3-row"><span class="type">Ink 简报</span><span class="body"><button class="idchip" data-id="J-7"><b>J-7</b>「改 L3」</button>派发；<button class="idchip" data-id="B-2"><b>B-2</b>「L3 结构」</button>合并；<button class="idchip" data-id="F-5"><b>F-5</b>「L3 三段」</button>写入</span></div>
+        </div>
+        <p style="margin-top:6px;font-size:9px;color:var(--muted)">扁平事件日志；尾部追加；超限整块前减。当前是宿主快照，不是 delta 日志。</p>
+      </div>
+
+      <div class="card req assistant" data-node="assistant">
+        <div class="kicker">本轮输出</div>
+        <h3>助手回复</h3>
+        <p>Mind 读 L0–L3 + L4，生成对用户的回复。</p>
+        <div class="hint" data-node="hint"><span class="pulse"></span>Ink 正在处理上一段对话…</div>
+      </div>
+
+      <div class="async" data-node="async">
+        <div class="async-head">后台异步 · 随时发生，不卡在这条线上</div>
+        <div class="async-chips">
+          <span>派发（可选）</span><span>Operator 结果</span><span>折叠 / 压缩</span><span>守夜 / 空闲</span><span>收件箱投递</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="col side" aria-label="Ink 上下文与缓存">
+      <div class="col-head">后台 · 异步 / 缓存</div>
+
+      <div class="card" data-node="inkctx2">
+        <div class="kicker">Ink 后台循环 · 只追加</div>
+        <h3>观察 → 理解 → 更新 → 装配 → 备下一轮</h3>
+        <div class="loop">用户没说话时，Ink 也在跑；不抢前台。</div>
+        <div class="inkstack" id="inkstack">
+          <div class="seg dialog"><span class="lab">对话段</span><span class="txt">用户和 Mind 定了 L3 三段结构。</span></div>
+          <div class="seg understand"><span class="lab">理解</span><span class="txt">从这段对话提取：L3 三段 + ID 标签，不是等用户再说。</span></div>
+          <div class="seg op"><span class="lab">操作段</span><span class="txt">Ink 改 assembleL3，跑测试，L3 现在三段。</span></div>
+          <div class="seg dialog"><span class="lab">对话段</span><span class="txt">用户要求 ID 带标签，不要裸奔。</span></div>
+          <div class="seg op"><span class="lab">操作段</span><span class="txt">Ink 加 labelOf；简报带 J-7 / B-2 / F-5。</span></div>
+        </div>
+        <p style="margin-top:6px;font-size:9px;color:var(--muted)">旧段太长再折一层；原文在账本，不丢。</p>
+      </div>
+
+      <div class="card" data-node="cache">
+        <div class="kicker">缓存边界</div>
+        <h3>前缀稳定，L3 在尾部</h3>
+        <div class="cache" id="cache">
+          <div class="cache-seg stable" data-cache="L0"><span>L0</span><span class="bar"></span><span>稳定</span></div>
+          <div class="cache-seg stable" data-cache="history"><span>L1/L2</span><span class="bar"></span><span>历史</span></div>
+          <div class="cache-seg stable" data-cache="L4"><span>L4</span><span class="bar"></span><span>本轮</span></div>
+          <div class="cache-seg tail" data-cache="L3"><span>L3</span><span class="bar"></span><span>尾部</span></div>
+          <div class="cache-seg new" data-cache="assistant"><span>回复</span><span class="bar"></span><span>新生成</span></div>
+        </div>
+        <p style="margin-top:6px;font-size:9px;color:var(--muted)">L3 变了只影响尾部；前面的对话前缀不受影响。</p>
+      </div>
+
+      <div class="card" data-node="legend">
+        <div class="kicker">ID 图例 · 点开可追溯</div>
+        <div class="legend">
+          <button class="idchip" data-id="J-7"><b>J-7</b> 改 L3</button>
+          <button class="idchip" data-id="B-2"><b>B-2</b> L3 结构</button>
+          <button class="idchip" data-id="F-5"><b>F-5</b> L3 三段</button>
+          <button class="idchip" data-id="D-3"><b>D-3</b> 合并？</button>
+        </div>
+        <p style="margin-top:6px;font-size:9px;color:var(--muted)">J=任务 B=分支 F=事实 D=决定；账本是唯一真相。</p>
+      </div>
+
+      <div class="card note" data-node="stepnote">
+        <h4 id="step-title">用户说话</h4>
+        <p id="step-detail">用户话进入 L4；此时请求里已有 L0/L1/L2，L3 是上一轮快照。</p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="timeline">
+      <div class="tl-track" id="track"></div>
+      <div class="tl-bar"><div class="tl-fill" id="fill"></div></div>
+    </div>
+    <div class="foot">
+      <span><b>注意</b> 讲解顺序 ≠ 执行顺序；后台事件随时发生，前台不等后台。</span>
+      <span><b>拉取</b> ink_status · ink_inbox open · ink_facts list · ink_loops list · ink_branch get · ink_recall</span>
+      <span><b>推送</b> L3 需你决定 · Ink 简报 · inbox preview</span>
+      <span><b>写入</b> ink_dispatch · ink_branch · ink_loops · ink_facts · ink_fold · ink_commit</span>
+    </div>
+  </footer>
+</div>
+
+<div class="trace" id="trace">
+  <button class="x" id="trace-x" type="button">×</button>
+  <h4 id="trace-title">J-7</h4>
+  <p id="trace-detail"></p>
+  <p class="chain" id="trace-chain"></p>
+</div>
+
+<script>
+const STEPS = [
+  { title: '上一轮结束', detail: '用户和 Mind 这一轮结束；前台空闲，Ink 接手上一段对话。不是等用户再说。', nodes: ['assistant', 'inkctx'], cache: 'L0' },
+  { title: 'Ink 观察', detail: 'Ink 看 user / assistant 说了什么；不读推理链。后台开始，不阻塞前台。', nodes: ['inkctx'], cache: 'L0' },
+  { title: 'Ink 理解需求', detail: '从对话里提取意图、约束、未决项；这一步以前被漏掉了。', nodes: ['inkctx', 'inkctx2'], cache: 'L0' },
+  { title: 'Ink 更新上下文', detail: '对话段 / 操作段交替叠；每批操作立即压成一段；账本全量可查。', nodes: ['inkctx2'], cache: 'L0' },
+  { title: 'Ink 装配 L3', detail: '尽量提前装：历史 / 需你决定 / Ink 简报；来不及就先用最近完成快照，首轮现算。ID 必须带标签。', nodes: ['ledger', 'L3'], wire: 'ledger-L3', cache: 'L3' },
+  { title: '用户说话 → 取快照', detail: '先用最近已完成的 L3；首轮没有就现算；不硬等装配。半轮～一轮延迟可接受。', nodes: ['gate', 'user', 'L4'], wire: 'user-L4', cache: 'L4' },
+  { title: 'Mind 读请求', detail: 'L0 → L1/L2 → L4 → L3；L3 是最近完成的快照，前缀稳定。', nodes: ['L0', 'L1L2', 'L4', 'L3'], cache: 'L0' },
+  { title: 'Mind 调工具', detail: '实时；长工具后台化，Mind 不被卡住，尽量让他感觉无感。', nodes: ['l5', 'assistant'], wire: 'l5-assistant', cache: 'assistant' },
+  { title: 'Mind 回复 / 结束', detail: 'turn end；对话交给 Ink；前台只留一句「Ink 正在处理」，不打扰。', nodes: ['assistant', 'hint'], cache: 'assistant' },
+  { title: '后台异步', detail: '派发/开发是可选项；Operator 结果 / 折叠 / 压缩 / 空闲 / 守夜随时发生，不卡在这条线上，也不一定每轮都有。', nodes: ['async', 'operator', 'inkctx2'], cache: 'L0' }
+];
+
+const TRACE = {
+  'J-7': { title: 'J-7 · 任务', detail: 'Operator O-3 正在改 assembleL3。', chain: 'jobs.jsonl → J-7 → Operator O-3 → B-2' },
+  'B-2': { title: 'B-2 · 鱼骨分支', detail: '从第 41 轮「L3 结构」这句话长出来的分支。', chain: 'branches.jsonl → B-2 → turn 41 → J-7' },
+  'F-5': { title: 'F-5 · 事实卡', detail: '「L3 只留历史 / 需你决定 / Ink 简报」。', chain: 'facts.jsonl → F-5 → L3 三段' },
+  'D-3': { title: 'D-3 · 决定 / note', detail: '「B-2 要不要合并？」默认合并，不答先挂着。', chain: 'notes.jsonl → D-3 → I-3 → L3 需你决定' }
+};
+
+const stage = document.getElementById('stage');
+const wires = document.getElementById('wires');
+const track = document.getElementById('track');
+const fill = document.getElementById('fill');
+const status = document.getElementById('status');
+const stepTitle = document.getElementById('step-title');
+const stepDetail = document.getElementById('step-detail');
+const trace = document.getElementById('trace');
+
+const WIRES = [
+  { id: 'user-L4', from: 'user', to: 'L4', color: '#3fb950' },
+  { id: 'ledger-L3', from: 'ledger', to: 'L3', color: '#a371f7' },
+  { id: 'l5-assistant', from: 'l5', to: 'assistant', color: '#6e7b8f' }
+];
+
+let current = 0;
+let playing = true;
+let timer = null;
+let paths = new Map();
+
+function nodeEl(id) { return document.querySelector('[data-node="' + id + '"]'); }
+
+function rectOf(id) {
+  const el = nodeEl(id);
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  const s = stage.getBoundingClientRect();
+  return { x: r.left - s.left, y: r.top - s.top, w: r.width, h: r.height };
+}
+
+function edgePoint(r, side) {
+  if (side === 'left') return { x: r.x, y: r.y + r.h / 2 };
+  if (side === 'right') return { x: r.x + r.w, y: r.y + r.h / 2 };
+  if (side === 'top') return { x: r.x + r.w / 2, y: r.y };
+  return { x: r.x + r.w / 2, y: r.y + r.h };
+}
+
+function buildPath(a, b) {
+  const horizontal = Math.abs(b.x - a.x) > Math.abs(b.y - a.y);
+  if (horizontal) {
+    const s = a.x < b.x ? edgePoint(a, 'right') : edgePoint(a, 'left');
+    const e = a.x < b.x ? edgePoint(b, 'left') : edgePoint(b, 'right');
+    const midX = (s.x + e.x) / 2;
+    return `M ${s.x} ${s.y} H ${midX} V ${e.y} H ${e.x}`;
+  }
+  const s = a.y < b.y ? edgePoint(a, 'bottom') : edgePoint(a, 'top');
+  const e = a.y < b.y ? edgePoint(b, 'top') : edgePoint(b, 'bottom');
+  const midY = (s.y + e.y) / 2;
+  return `M ${s.x} ${s.y} V ${midY} H ${e.x} V ${e.y}`;
+}
+
+function drawWires() {
+  const sr = stage.getBoundingClientRect();
+  wires.setAttribute('viewBox', `0 0 ${sr.width} ${sr.height}`);
+  wires.setAttribute('width', sr.width);
+  wires.setAttribute('height', sr.height);
+  wires.innerHTML = '';
+  paths.clear();
+  const defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
+  WIRES.forEach((w) => {
+    const marker = document.createElementNS('http://www.w3.org/2000/svg', 'marker');
+    marker.setAttribute('id', 'arrow-' + w.id);
+    marker.setAttribute('viewBox', '0 0 10 10');
+    marker.setAttribute('refX', '8');
+    marker.setAttribute('refY', '5');
+    marker.setAttribute('markerWidth', '7');
+    marker.setAttribute('markerHeight', '7');
+    marker.setAttribute('orient', 'auto-start-reverse');
+    const head = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    head.setAttribute('d', 'M 0 0 L 10 5 L 0 10 z');
+    head.setAttribute('fill', w.color);
+    marker.appendChild(head);
+    defs.appendChild(marker);
+  });
+  wires.appendChild(defs);
+  WIRES.forEach((w) => {
+    const a = rectOf(w.from);
+    const b = rectOf(w.to);
+    if (!a || !b) return;
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('class', 'wire');
+    p.setAttribute('data-wire', w.id);
+    p.setAttribute('d', buildPath(a, b));
+    p.setAttribute('stroke', w.color);
+    p.setAttribute('marker-end', 'url(#arrow-' + w.id + ')');
+    wires.appendChild(p);
+    paths.set(w.id, p);
+  });
+}
+
+function clearActive() {
+  document.querySelectorAll('.card.active').forEach((el) => el.classList.remove('active'));
+  document.querySelectorAll('.wire.active').forEach((el) => el.classList.remove('active'));
+  document.querySelectorAll('.cache-seg.active').forEach((el) => el.classList.remove('active'));
+  document.querySelectorAll('.idchip.hot').forEach((el) => el.classList.remove('hot'));
+  document.querySelectorAll('.seg.compress').forEach((el) => el.classList.remove('compress'));
+  document.querySelectorAll('.stack-head.active, .hint.active, .async.active').forEach((el) => el.classList.remove('active'));
+}
+
+function animateWire(id) {
+  const path = paths.get(id);
+  if (!path) return;
+  const len = path.getTotalLength();
+  const color = path.getAttribute('stroke');
+  const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+  c.setAttribute('r', '4');
+  c.setAttribute('fill', color);
+  c.style.filter = 'drop-shadow(0 0 5px ' + color + ')';
+  wires.appendChild(c);
+  const start = performance.now();
+  const tick = (now) => {
+    const t = Math.min(1, (now - start) / 850);
+    const p = path.getPointAtLength(t * len);
+    c.setAttribute('cx', p.x);
+    c.setAttribute('cy', p.y);
+    c.setAttribute('opacity', String(t > 0.9 ? (1 - t) * 10 : 1));
+    if (t < 1) requestAnimationFrame(tick);
+    else c.remove();
+  };
+  requestAnimationFrame(tick);
+}
+
+function setCache(which) {
+  document.querySelectorAll('.cache-seg').forEach((el) => {
+    el.classList.toggle('active', el.dataset.cache === which);
+  });
+}
+
+function showStep(index) {
+  current = index;
+  const step = STEPS[index];
+  clearActive();
+  step.nodes.forEach((id) => {
+    const el = nodeEl(id);
+    if (el) el.classList.add('active');
+  });
+  if (step.wire) {
+    const wire = paths.get(step.wire);
+    if (wire) wire.classList.add('active');
+    animateWire(step.wire);
+  }
+  if (index === 9) {
+    document.querySelectorAll('#inkstack .seg').forEach((el) => el.classList.add('compress'));
+  }
+  if (index === 4) {
+    document.querySelectorAll('.idchip[data-id="D-3"]').forEach((el) => el.classList.add('hot'));
+  }
+  setCache(step.cache);
+  stepTitle.textContent = step.title;
+  stepDetail.textContent = step.detail;
+  status.textContent = '第 ' + (index + 1) + ' / ' + STEPS.length + ' 步';
+  fill.style.width = ((index + 1) / STEPS.length * 100) + '%';
+  document.querySelectorAll('.tl-step').forEach((el, i) => el.classList.toggle('active', i === index));
+}
+
+function startPlay() {
+  stopPlay();
+  playing = true;
+  document.getElementById('play').textContent = '暂停';
+  timer = setInterval(() => {
+    showStep((current + 1) % STEPS.length);
+  }, 2600);
+}
+
+function stopPlay() {
+  playing = false;
+  if (timer) clearInterval(timer);
+  timer = null;
+  document.getElementById('play').textContent = '播放';
+}
+
+function showTrace(id) {
+  const data = TRACE[id];
+  if (!data) return;
+  document.getElementById('trace-title').textContent = data.title;
+  document.getElementById('trace-detail').textContent = data.detail;
+  document.getElementById('trace-chain').textContent = data.chain;
+  trace.classList.add('show');
+}
+
+function init() {
+  STEPS.forEach((step, index) => {
+    const btn = document.createElement('button');
+    btn.className = 'tl-step ' + (index <= 4 ? 'bg' : index <= 8 ? 'fg' : 'async');
+    btn.type = 'button';
+    btn.textContent = step.title;
+    btn.addEventListener('click', () => { stopPlay(); showStep(index); });
+    track.appendChild(btn);
+  });
+
+  document.querySelectorAll('.idchip').forEach((chip) => {
+    chip.addEventListener('click', (event) => {
+      event.stopPropagation();
+      showTrace(chip.dataset.id);
+    });
+  });
+  document.getElementById('trace-x').addEventListener('click', () => trace.classList.remove('show'));
+
+  document.querySelectorAll('.card').forEach((card) => {
+    card.addEventListener('click', () => {
+      const node = card.dataset.node;
+      const step = STEPS.find((s) => s.nodes.includes(node));
+      if (step) { stopPlay(); showStep(STEPS.indexOf(step)); }
+    });
+  });
+
+  document.getElementById('play').addEventListener('click', () => {
+    if (playing) stopPlay();
+    else startPlay();
+  });
+  document.getElementById('replay').addEventListener('click', () => {
+    showStep(0);
+    startPlay();
+  });
+
+  drawWires();
+  showStep(0);
+  startPlay();
+  window.addEventListener('resize', () => { drawWires(); showStep(current); });
+}
+
+init();
+</script>
+</body>
+</html>

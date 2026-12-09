@@ -1,0 +1,235 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "MiOpIIk Agent 完整架构",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "animation": "trace",
+    "output": "docs/images/miopiik-architecture-full.html",
+    "views": [
+      {
+        "id": "conversation-loop",
+        "label": "对话闭环",
+        "focus": [
+          "user",
+          "mind",
+          "l3",
+          "ink"
+        ],
+        "note": "用户只跟 Mind 说话；L3 每轮从账本抽出索引注入；Ink 在后台接住。"
+      },
+      {
+        "id": "dispatch-loop",
+        "label": "派发闭环",
+        "focus": [
+          "ink",
+          "operator"
+        ],
+        "note": "Ink 把契约和分支切片交给 Operator；结果经 ink_report / ink_ask 回来。"
+      },
+      {
+        "id": "ledger-and-views",
+        "label": "账本与显示",
+        "focus": [
+          "ink",
+          "ledger"
+        ],
+        "note": "JSONL 是唯一真相；L3 只是索引；IUI 只读 projection。"
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "user",
+      "type": "external",
+      "label": "用户",
+      "sublabel": "只跟 Mind 说话",
+      "pos": [
+        40,
+        340
+      ],
+      "size": [
+        120,
+        64
+      ]
+    },
+    {
+      "id": "mind",
+      "type": "frontend",
+      "label": "Mind 前台",
+      "sublabel": "prompt.js + tools.js",
+      "tag": "12 ink_* / 唯一出口",
+      "pos": [
+        240,
+        340
+      ],
+      "size": [
+        170,
+        70
+      ]
+    },
+    {
+      "id": "ink",
+      "type": "backend",
+      "label": "Ink 中间层",
+      "sublabel": "engine.js / converse.js / compile.js",
+      "tag": "host Engine",
+      "pos": [
+        500,
+        340
+      ],
+      "size": [
+        190,
+        80
+      ]
+    },
+    {
+      "id": "operator",
+      "type": "backend",
+      "label": "Operator",
+      "sublabel": "子会话 / 契约 + 切片",
+      "tag": "subagents",
+      "pos": [
+        780,
+        340
+      ],
+      "size": [
+        160,
+        70
+      ]
+    },
+    {
+      "id": "l3",
+      "type": "messagebus",
+      "label": "L3 后台索引",
+      "sublabel": "systemPrompt.context",
+      "tag": "每轮装配",
+      "pos": [
+        245,
+        180
+      ],
+      "size": [
+        160,
+        60
+      ]
+    },
+    {
+      "id": "ledger",
+      "type": "database",
+      "label": "JSONL 账本",
+      "sublabel": "observations / loops / facts",
+      "tag": "append-only",
+      "pos": [
+        500,
+        170
+      ],
+      "size": [
+        190,
+        64
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "DSH Host（Cordis 插件进程）",
+      "wraps": [
+        "mind",
+        "ink",
+        "operator",
+        "l3",
+        "ledger"
+      ],
+      "pad": 32
+    }
+  ],
+  "connections": [
+    {
+      "id": "user-to-mind",
+      "from": "user",
+      "to": "mind",
+      "label": "对话",
+      "variant": "emphasis"
+    },
+    {
+      "id": "mind-to-ink",
+      "from": "mind",
+      "to": "ink",
+      "label": "ink_*",
+      "variant": "emphasis"
+    },
+    {
+      "id": "ledger-to-l3",
+      "from": "ledger",
+      "to": "l3",
+      "label": "装配"
+    },
+    {
+      "id": "l3-to-mind",
+      "from": "l3",
+      "to": "mind",
+      "label": "每轮注入",
+      "variant": "dashed",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "route": "orthogonal-v",
+      "labelAt": [
+        338,
+        280
+      ]
+    },
+    {
+      "id": "ink-to-operator",
+      "from": "ink",
+      "to": "operator",
+      "label": "契约 / 回报",
+      "variant": "emphasis"
+    },
+    {
+      "id": "ink-to-ledger",
+      "from": "ink",
+      "to": "ledger",
+      "label": "记账",
+      "fromSide": "top",
+      "toSide": "bottom",
+      "route": "orthogonal-v",
+      "labelAt": [
+        608,
+        280
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "三层",
+      "items": [
+        "Mind：12 ink_* / 唯一出口",
+        "Ink：engine.js / converse.js / compile.js",
+        "Operator：subagents / ink_report / ink_ask",
+        "任务板：Lead 会籍 / Ink 开卡"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "两条时间线",
+      "items": [
+        "前台对话 append-only",
+        "后台任务异步推进",
+        "结果编译成消息再回来",
+        "L3 每轮注入 systemPrompt.context"
+      ]
+    },
+    {
+      "dot": "violet",
+      "title": "账本与显示",
+      "items": [
+        "JSONL：observations / loops / facts",
+        "L3 只是每轮索引",
+        "IUI 只读 projection",
+        "设置：4 个热生效控件"
+      ]
+    }
+  ]
+}

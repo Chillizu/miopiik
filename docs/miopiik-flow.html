@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MiOpIIk · 三层流动</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #080b11;
+    --surface: #0f1520;
+    --border: #243042;
+    --text: #e6edf3;
+    --muted: #8b98a9;
+    --accent: #4f8cff;
+    --amber: #f0b429;
+    --green: #3fb950;
+    --violet: #a371f7;
+    --gray: #6e7b8f;
+    --grid: rgba(79, 140, 255, 0.06);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+  body {
+    background:
+      radial-gradient(900px 460px at 15% -10%, rgba(79, 140, 255, 0.2), transparent 60%),
+      radial-gradient(760px 420px at 100% 10%, rgba(163, 113, 247, 0.12), transparent 60%),
+      var(--bg);
+    color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  }
+  .stage { position: fixed; inset: 0; }
+  svg { width: 100%; height: 100%; display: block; background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px); background-size: 30px 30px; }
+  .brand { position: fixed; top: 22px; right: 26px; color: var(--muted); font-size: 10px; letter-spacing: .16em; text-transform: uppercase; }
+  .brand b { color: var(--accent); font-weight: 600; }
+  .hud { position: fixed; top: 24px; left: 30px; display: flex; gap: 14px; align-items: flex-start; max-width: 620px; }
+  .stepno { font-size: 34px; line-height: 1; font-weight: 700; color: var(--accent); letter-spacing: -.04em; min-width: 54px; }
+  .hud h1 { margin: 0 0 3px; font-size: 22px; letter-spacing: -.03em; font-weight: 650; }
+  .hud p { margin: 0; color: var(--muted); font-size: 12.5px; }
+  .timeline { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); width: min(1080px, calc(100vw - 40px)); background: rgba(10, 14, 21, .82); border: 1px solid var(--border); border-radius: 14px; padding: 9px 12px 10px; backdrop-filter: blur(10px); }
+  .tl-track { display: grid; grid-template-columns: repeat(10, 1fr); gap: 5px; }
+  .tl-step { position: relative; text-align: center; font-size: 9px; color: var(--muted); padding-top: 5px; }
+  .tl-step::before { content: ""; position: absolute; top: 0; left: 50%; width: 7px; height: 7px; border-radius: 50%; background: var(--border); transform: translateX(-50%); transition: .18s ease; }
+  .tl-step.done::before { background: var(--accent); opacity: .55; }
+  .tl-step.active { color: var(--text); }
+  .tl-step.active::before { background: var(--accent); box-shadow: 0 0 0 4px rgba(79, 140, 255, .18); }
+  .tl-bar { height: 2px; margin-top: 8px; background: var(--border); border-radius: 2px; overflow: hidden; }
+  .tl-fill { height: 100%; width: 0; background: linear-gradient(90deg, #4f8cff, #6d6bff); transition: width .4s ease; }
+  .controls { position: fixed; right: 22px; bottom: 28px; display: flex; gap: 7px; }
+  .controls button { border: 1px solid var(--border); background: rgba(15, 21, 32, .85); color: var(--text); border-radius: 999px; padding: 6px 11px; font: inherit; font-size: 10px; cursor: pointer; }
+  .controls button:hover { border-color: var(--accent); }
+  body.capture .controls { display: none; }
+  .node rect { fill: var(--surface); stroke: var(--border); stroke-width: 1.5; transition: .2s ease; }
+  .node.active rect { stroke: var(--accent); stroke-width: 2.6; filter: url(#glow); }
+  .node[data-node="mind"] rect { stroke: var(--accent); }
+  .node[data-node="ink"] rect { stroke: #58a6ff; }
+  .node[data-node="operator"] rect { stroke: var(--green); }
+  .node[data-node="l3"] rect { stroke: var(--amber); }
+  .node[data-node="taskboard"] rect { stroke: var(--violet); }
+  .node[data-node="iui"] rect { stroke: var(--gray); }
+  .n-title { fill: var(--text); font-size: 17px; font-weight: 680; pointer-events: none; }
+  .n-sub { fill: var(--muted); font-size: 10.5px; pointer-events: none; }
+  .n-tag { fill: var(--accent); font-size: 9.5px; pointer-events: none; }
+  .edge { fill: none; stroke-width: 1.8; opacity: .75; transition: .2s ease; }
+  .edge[data-type="forced"] { stroke: var(--accent); }
+  .edge[data-type="active"] { stroke: var(--amber); stroke-dasharray: 7 5; }
+  .edge[data-type="silent"] { stroke: var(--gray); stroke-dasharray: 2 6; }
+  .edge.active { opacity: 1; stroke-width: 3; }
+  .edge.dim { opacity: .12; }
+  .edge-label { fill: var(--muted); font-size: 10px; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; pointer-events: none; }
+  .ambient { opacity: .32; pointer-events: none; }
+  .packet { pointer-events: none; }
+  .packet rect { fill: rgba(8, 12, 18, .94); }
+  .packet text { font-size: 10.5px; font-weight: 600; letter-spacing: .01em; }
+  .mini rect { opacity: .85; }
+  @media (prefers-reduced-motion: reduce) {
+    .ambient { display: none; }
+    * { transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="stage">
+  <svg viewBox="0 0 1200 700" preserveAspectRatio="xMidYMid meet" aria-label="MiOpIIk 三层流动动画">
+    <defs>
+      <marker id="a-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10z" fill="#4f8cff"/></marker>
+      <marker id="a-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10z" fill="#f0b429"/></marker>
+      <marker id="a-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10z" fill="#6e7b8f"/></marker>
+      <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+        <feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+      </filter>
+    </defs>
+
+    <g id="edges">
+      <path id="e-user-mind" class="edge" data-type="forced" data-edge="user-mind" d="M 200 360 L 290 360" marker-end="url(#a-blue)"/>
+      <text class="edge-label" x="245" y="348" text-anchor="middle">对话</text>
+
+      <path id="e-mind-ink" class="edge" data-type="forced" data-edge="mind-ink" d="M 510 360 L 600 360" marker-end="url(#a-blue)"/>
+      <text class="edge-label" x="555" y="348" text-anchor="middle">ink_*</text>
+
+      <path id="e-ink-l3" class="edge" data-type="forced" data-edge="ink-l3" d="M 620 300 C 590 268 560 232 520 200" marker-end="url(#a-blue)"/>
+      <text class="edge-label" x="575" y="250" text-anchor="middle">装配</text>
+
+      <path id="e-l3-mind" class="edge" data-type="forced" data-edge="l3-mind" d="M 400 180 L 400 300" marker-end="url(#a-blue)"/>
+      <text class="edge-label" x="410" y="250" text-anchor="start">每轮注入</text>
+
+      <path id="e-ink-operator" class="edge" data-type="forced" data-edge="ink-operator" d="M 830 360 L 920 360" marker-end="url(#a-blue)"/>
+      <text class="edge-label" x="875" y="348" text-anchor="middle">契约 / 回报</text>
+
+      <path id="e-ink-ledger" class="edge" data-type="forced" data-edge="ink-ledger" d="M 710 430 L 710 540" marker-end="url(#a-blue)"/>
+      <text class="edge-label" x="720" y="492" text-anchor="start">append-only</text>
+
+      <path id="e-ink-taskboard" class="edge" data-type="active" data-edge="ink-taskboard" d="M 830 320 C 870 280 890 240 920 200" marker-end="url(#a-amber)"/>
+      <text class="edge-label" x="885" y="258" text-anchor="middle">任务卡</text>
+
+      <path id="e-ledger-iui" class="edge" data-type="silent" data-edge="ledger-iui" d="M 830 585 L 920 585" marker-end="url(#a-gray)"/>
+      <text class="edge-label" x="875" y="573" text-anchor="middle">projection</text>
+    </g>
+
+    <g id="ambient" class="ambient">
+      <circle r="2.4" fill="#4f8cff"><animateMotion dur="4.2s" repeatCount="indefinite"><mpath href="#e-user-mind"/></animateMotion></circle>
+      <circle r="2.4" fill="#4f8cff"><animateMotion dur="4.2s" begin=".6s" repeatCount="indefinite"><mpath href="#e-mind-ink"/></animateMotion></circle>
+      <circle r="2.4" fill="#4f8cff"><animateMotion dur="4.2s" begin="1.2s" repeatCount="indefinite"><mpath href="#e-ink-operator"/></animateMotion></circle>
+      <circle r="2.4" fill="#4f8cff"><animateMotion dur="4.2s" begin="1.8s" repeatCount="indefinite"><mpath href="#e-ink-ledger"/></animateMotion></circle>
+      <circle r="2.4" fill="#f0b429"><animateMotion dur="4.6s" begin=".9s" repeatCount="indefinite"><mpath href="#e-l3-mind"/></animateMotion></circle>
+      <circle r="2.2" fill="#6e7b8f"><animateMotion dur="5s" begin="1.4s" repeatCount="indefinite"><mpath href="#e-ledger-iui"/></animateMotion></circle>
+    </g>
+
+    <g id="nodes">
+      <g class="node" data-node="user">
+        <rect x="50" y="320" width="150" height="80" rx="16"/>
+        <text class="n-title" x="125" y="353" text-anchor="middle">用户</text>
+        <text class="n-sub" x="125" y="372" text-anchor="middle">只跟 Mind 说话</text>
+      </g>
+
+      <g class="node" data-node="mind">
+        <rect x="290" y="300" width="220" height="120" rx="16"/>
+        <text class="n-title" x="400" y="332" text-anchor="middle">Mind 前台</text>
+        <text class="n-sub" x="400" y="351" text-anchor="middle">prompt.js + tools.js</text>
+        <text class="n-tag" x="400" y="370" text-anchor="middle">12 ink_* / 唯一出口</text>
+        <g class="mini">
+          <rect x="325" y="392" width="20" height="5" rx="2" fill="#4f8cff"/>
+          <rect x="351" y="392" width="20" height="5" rx="2" fill="#4f8cff" opacity=".8"/>
+          <rect x="377" y="392" width="20" height="5" rx="2" fill="#4f8cff" opacity=".65"/>
+          <rect x="403" y="392" width="20" height="5" rx="2" fill="#f0b429"/>
+          <rect x="429" y="392" width="20" height="5" rx="2" fill="#3fb950"/>
+          <rect x="455" y="392" width="20" height="5" rx="2" fill="#a371f7"/>
+        </g>
+      </g>
+
+      <g class="node" data-node="ink">
+        <rect x="600" y="300" width="230" height="130" rx="16"/>
+        <text class="n-title" x="715" y="330" text-anchor="middle">Ink 中间层</text>
+        <text class="n-sub" x="715" y="349" text-anchor="middle">engine / converse / compile</text>
+        <text class="n-tag" x="715" y="368" text-anchor="middle">记账 · 编译 · 评估 · 派发</text>
+        <g class="mini">
+          <rect x="635" y="392" width="24" height="5" rx="2" fill="#4f8cff"/>
+          <rect x="665" y="392" width="24" height="5" rx="2" fill="#4f8cff" opacity=".8"/>
+          <rect x="695" y="392" width="24" height="5" rx="2" fill="#f0b429"/>
+          <rect x="725" y="392" width="24" height="5" rx="2" fill="#a371f7"/>
+          <rect x="755" y="392" width="24" height="5" rx="2" fill="#6e7b8f"/>
+        </g>
+      </g>
+
+      <g class="node" data-node="operator">
+        <rect x="920" y="320" width="190" height="100" rx="16"/>
+        <text class="n-title" x="1015" y="353" text-anchor="middle">Operator</text>
+        <text class="n-sub" x="1015" y="372" text-anchor="middle">子会话 / 契约 + 切片</text>
+        <g class="mini">
+          <rect x="955" y="392" width="24" height="5" rx="2" fill="#4f8cff"/>
+          <rect x="985" y="392" width="24" height="5" rx="2" fill="#4f8cff" opacity=".8"/>
+          <rect x="1015" y="392" width="24" height="5" rx="2" fill="#f0b429"/>
+          <rect x="1045" y="392" width="24" height="5" rx="2" fill="#a371f7"/>
+        </g>
+      </g>
+
+      <g class="node" data-node="l3">
+        <rect x="290" y="100" width="220" height="80" rx="16"/>
+        <text class="n-title" x="400" y="132" text-anchor="middle">L3 后台索引</text>
+        <text class="n-sub" x="400" y="151" text-anchor="middle">systemPrompt.context · ≤20 行</text>
+      </g>
+
+      <g class="node" data-node="taskboard">
+        <rect x="920" y="100" width="190" height="80" rx="16"/>
+        <text class="n-title" x="1015" y="132" text-anchor="middle">DSH 任务板</text>
+        <text class="n-sub" x="1015" y="151" text-anchor="middle">Lead 会籍 / 开卡 · 收口</text>
+      </g>
+
+      <g class="node" data-node="ledger">
+        <rect x="600" y="540" width="230" height="90" rx="16"/>
+        <text class="n-title" x="715" y="574" text-anchor="middle">JSONL 账本</text>
+        <text class="n-sub" x="715" y="593" text-anchor="middle">observations / loops / facts</text>
+      </g>
+
+      <g class="node" data-node="iui">
+        <rect x="920" y="540" width="190" height="80" rx="16"/>
+        <text class="n-title" x="1015" y="572" text-anchor="middle">IUI 三视图</text>
+        <text class="n-sub" x="1015" y="591" text-anchor="middle">鱼骨 / 流水 / 所见 · 只读</text>
+      </g>
+    </g>
+
+    <g id="packets"></g>
+  </svg>
+</div>
+
+<div class="hud">
+  <div class="stepno" id="stepno">01</div>
+  <div>
+    <h1 id="title">用户说话</h1>
+    <p id="caption">U-1 原话进入 Mind 的 L4</p>
+  </div>
+</div>
+<div class="brand"><b>MiOpIIk</b> · flow</div>
+
+<div class="timeline">
+  <div class="tl-track" id="track"></div>
+  <div class="tl-bar"><div class="tl-fill" id="fill"></div></div>
+</div>
+<div class="controls">
+  <button id="pause" type="button">暂停</button>
+  <button id="replay" type="button">重播</button>
+</div>
+
+<script>
+const STEPS = [
+  { n: '01', title: '用户说话', caption: 'U-1 原话进入 Mind 的 L4', nodes: ['user', 'mind'], edges: ['user-mind'], packets: [{ edge: 'user-mind', label: 'U-1', color: '#4f8cff' }] },
+  { n: '02', title: 'Mind 回复', caption: 'A-1 最终话回到用户；Ink 不插嘴', nodes: ['mind', 'user'], edges: ['user-mind'], packets: [{ edge: 'user-mind', label: 'A-1', color: '#4f8cff', reverse: true }] },
+  { n: '03', title: 'turn/end：Ink 观察', caption: '最终话 append 进 ink-context；推理链不进', nodes: ['mind', 'ink'], edges: ['mind-ink'], packets: [{ edge: 'mind-ink', label: 'OBS', color: '#4f8cff' }] },
+  { n: '04', title: 'Ink 对话编译', caption: 'converse.js 读 head+tail → claims / loops', nodes: ['ink', 'l3'], edges: ['ink-l3'], packets: [{ edge: 'ink-l3', label: 'C-1', color: '#4f8cff' }] },
+  { n: '05', title: '派发', caption: 'J-7 契约 + 分支切片 → Operator', nodes: ['ink', 'operator'], edges: ['ink-operator'], packets: [{ edge: 'ink-operator', label: 'J-7', color: '#4f8cff' }] },
+  { n: '06', title: 'Operator 执行', caption: 'ink_ask / ink_report 回到 Ink；全文不回流主对话', nodes: ['operator', 'ink'], edges: ['ink-operator'], packets: [{ edge: 'ink-operator', label: 'ASK', color: '#3fb950', reverse: true }] },
+  { n: '07', title: '结果编译', caption: '产物 → 收件箱预览；detail 里留全文', nodes: ['ink', 'ledger'], edges: ['ink-ledger'], packets: [{ edge: 'ink-ledger', label: 'D-9', color: '#4f8cff' }] },
+  { n: '08', title: '下一轮 L3', caption: 'assembleL3 → ≤20 行索引注入 Mind', nodes: ['l3', 'mind'], edges: ['l3-mind'], packets: [{ edge: 'l3-mind', label: 'L3', color: '#f0b429' }] },
+  { n: '09', title: 'Mind 处理', caption: 'open / defer / share / handle；收件箱留痕', nodes: ['mind', 'l3'], edges: ['l3-mind'], packets: [{ edge: 'l3-mind', label: 'I-3', color: '#f0b429', reverse: true }] },
+  { n: '10', title: '空闲提议', caption: '30 分钟无真人 → 草稿提议；只提议，不派发', nodes: ['ink', 'l3', 'mind'], edges: ['ink-l3', 'l3-mind'], packets: [{ edge: 'l3-mind', label: 'IDLE', color: '#f0b429' }] }
+];
+
+const SHORT = ['用户', '回复', '观察', '编译', '派发', '执行', '结果', 'L3', '处理', '空闲'];
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const packetsLayer = document.getElementById('packets');
+const nodes = [...document.querySelectorAll('.node')];
+const edges = [...document.querySelectorAll('.edge')];
+const stepno = document.getElementById('stepno');
+const title = document.getElementById('title');
+const caption = document.getElementById('caption');
+const track = document.getElementById('track');
+const fill = document.getElementById('fill');
+const isCapture = new URLSearchParams(location.search).has('capture');
+if (isCapture) document.body.classList.add('capture');
+
+const timeline = STEPS.map((step, index) => {
+  const el = document.createElement('div');
+  el.className = 'tl-step';
+  el.dataset.index = String(index);
+  el.textContent = SHORT[index];
+  track.appendChild(el);
+  return el;
+});
+
+let current = 0;
+let timer = null;
+let paused = false;
+
+function clearActive() {
+  nodes.forEach((node) => node.classList.remove('active'));
+  edges.forEach((edge) => edge.classList.remove('active'));
+}
+
+function activate(step) {
+  clearActive();
+  step.nodes.forEach((id) => {
+    const node = document.querySelector('.node[data-node="' + id + '"]');
+    if (node) node.classList.add('active');
+  });
+  step.edges.forEach((id) => {
+    const edge = document.querySelector('.edge[data-edge="' + id + '"]');
+    if (edge) edge.classList.add('active');
+  });
+}
+
+function spawnPacket(spec) {
+  const path = document.getElementById('e-' + spec.edge);
+  if (!path) return;
+  const length = path.getTotalLength();
+  const label = spec.label;
+  const width = Math.max(58, label.length * 7.2 + 22);
+  const g = document.createElementNS(SVG_NS, 'g');
+  g.setAttribute('class', 'packet');
+  const rect = document.createElementNS(SVG_NS, 'rect');
+  rect.setAttribute('x', String(-width / 2));
+  rect.setAttribute('y', '-12');
+  rect.setAttribute('width', String(width));
+  rect.setAttribute('height', '24');
+  rect.setAttribute('rx', '11');
+  rect.setAttribute('stroke', spec.color);
+  rect.setAttribute('stroke-width', '1');
+  const text = document.createElementNS(SVG_NS, 'text');
+  text.setAttribute('x', '0');
+  text.setAttribute('y', '4');
+  text.setAttribute('text-anchor', 'middle');
+  text.setAttribute('fill', spec.color);
+  text.textContent = label;
+  g.appendChild(rect);
+  g.appendChild(text);
+  packetsLayer.appendChild(g);
+
+  const duration = 1800;
+  const start = performance.now();
+  const tick = (now) => {
+    const t = Math.min(1, (now - start) / duration);
+    const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+    const pos = 0.1 + 0.8 * eased;
+    const p = path.getPointAtLength((spec.reverse ? 1 - pos : pos) * length);
+    g.setAttribute('transform', 'translate(' + p.x + ' ' + p.y + ')');
+    g.setAttribute('opacity', String(t > 0.9 ? (1 - t) * 10 : 1));
+    if (t < 1) requestAnimationFrame(tick);
+    else g.remove();
+  };
+  requestAnimationFrame(tick);
+}
+
+function showStep(index) {
+  current = index;
+  const step = STEPS[index];
+  stepno.textContent = step.n;
+  title.textContent = step.title;
+  caption.textContent = step.caption;
+  activate(step);
+  step.packets.forEach((spec) => spawnPacket(spec));
+  timeline.forEach((el, i) => {
+    el.classList.toggle('active', i === index);
+    el.classList.toggle('done', i < index);
+  });
+  fill.style.width = ((index + 1) / STEPS.length * 100) + '%';
+}
+
+function startAuto() {
+  stopAuto();
+  paused = false;
+  showStep(0);
+  timer = setInterval(() => {
+    const next = (current + 1) % STEPS.length;
+    showStep(next);
+  }, 2300);
+}
+
+function stopAuto() {
+  if (timer) clearInterval(timer);
+  timer = null;
+}
+
+function togglePause() {
+  if (paused) {
+    paused = false;
+    timer = setInterval(() => {
+      const next = (current + 1) % STEPS.length;
+      showStep(next);
+    }, 2300);
+    document.getElementById('pause').textContent = '暂停';
+  } else {
+    paused = true;
+    stopAuto();
+    document.getElementById('pause').textContent = '继续';
+  }
+}
+
+window.__step = (index) => {
+  stopAuto();
+  paused = true;
+  showStep(Number(index) % STEPS.length);
+  document.getElementById('pause').textContent = '继续';
+  return true;
+};
+window.__resume = () => {
+  startAuto();
+  document.getElementById('pause').textContent = '暂停';
+  return true;
+};
+
+document.getElementById('pause').addEventListener('click', togglePause);
+document.getElementById('replay').addEventListener('click', () => {
+  startAuto();
+  document.getElementById('pause').textContent = '暂停';
+});
+
+if (isCapture) {
+  showStep(0);
+} else {
+  startAuto();
+}
+</script>
+</body>
+</html>

@@ -4,3 +4,14 @@ node_modules/
 .playwright-mcp/
 *.log
 .DS_Store
+
+# 本地验收截图/录屏（根目录临时产物，不入库）
+/*.png
+/*.jpg
+/*.jpeg
+/*.gif
+/*.mp4
+/.preview-shopping/
+
+# 架构演示的视觉校验产物（主 HTML/JSON 入库，校验截图/报告不入库）
+/docs/images/*.visual-check.*
