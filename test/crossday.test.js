@@ -79,9 +79,9 @@ test('§10.1 第二天开工：用户不用问「我们在干嘛」——L3 自�
     const engine = new Engine({ store, sessionId: 's1' }) // 真实时间：今天
     const l3 = engine.l3Text()
 
-    assert.match(l3, /## 交接简报/)
+    assert.match(l3, /\[历史\] 交接简报/)
     assert.match(l3, /分支切片做完并验证/)
-    assert.match(l3, /下步（你昨天想的）：明天先做草稿态派发/)
+    assert.match(l3, /下步：明天先做草稿态派发/)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -94,9 +94,14 @@ test('§10.2 「继续昨天那个」：能精确说出停在哪一条，不用�
     const store = await openStore(dir, 's1')
     const engine = new Engine({ store, sessionId: 's1' })
     const l3 = engine.l3Text()
+    assert.match(l3, /\[历史\] 交接简报/)
 
-    assert.match(l3, /\[L-7\] 草稿态免门槛派发还没做/)
-    assert.match(l3, /闭合条件：草稿可以直接派发/)
+    // 开环不再塞进 L3 文本，但 sections 保留全量，Mind 可按需拉。
+    const snapshot = engine.assembleL3()
+    const loop = snapshot.sections.loops.find((entry) => entry.id === 'L-7')
+    assert.ok(loop !== undefined)
+    assert.equal(loop.closureCondition, '草稿可以直接派发、不必补齐六要素')
+
     // 昨天那两句原话仍然可被指认（U-id），不是靠"回忆"
     const utterances = engine.utteranceIndex()
     assert.equal(utterances[0].id, 'U-2')

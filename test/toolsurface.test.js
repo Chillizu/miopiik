@@ -51,3 +51,19 @@ test('真实注册一次：源码里出现的每个 ink_* 都真的注册上了�
   const missing = expected.filter((name) => !names.includes(name))
   assert.deepEqual(missing, [], `这些工具只在源码里，没有真的注册：${missing.join(', ')}`)
 })
+
+test('MIO-45：开环与事实工具不再声明会被静默忽略的 intent；试做入口只在 ink_branch', () => {
+  const blockOf = (name) => {
+    const at = toolsSource.indexOf(`name: '${name}'`)
+    assert.ok(at >= 0, `找不到工具 ${name}`)
+    const end = toolsSource.indexOf('ctx.tools.register(', at)
+    return toolsSource.slice(at, end < 0 ? undefined : end)
+  }
+  for (const name of ['ink_loops', 'ink_facts']) {
+    const block = blockOf(name)
+    assert.doesNotMatch(block, /\bintent:\s*\{/u, `${name} 不应再声明 intent`)
+    assert.doesNotMatch(block, /args\.intent/u, `${name} 不应再消费 intent`)
+  }
+  assert.match(blockOf('ink_branch'), /\bintent:\s*\{/u, 'ink_branch 才是试做意图入口')
+  assert.match(blockOf('ink_branch'), /case 'intent'/u)
+})

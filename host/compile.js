@@ -22,8 +22,38 @@ Rules:
 - claim states what changed, not what was done. No "I completed" phrasing.
 - question must be answerable by the user in one sentence.
 - Never invent facts that are not in the report. If unsure, lower conf.
+- The task outcome is authoritative. If it says failed/timeout/stalled, kind MUST be "preview" (never "absorb"), the claim must say the task did not finish and why, and a partial output must be described as partial. Never present unfinished work as completed.
 - Set contradicts=true ONLY when the report directly contradicts something Mind said to the user (quote it verbatim, and name its U-n when listed). Mind decides later whether and when to correct; your job is to make the conflict visible.
 - The listed statements may be old. An old statement contradicted by new evidence is exactly what this field exists for.`
+
+/** 任务终态：只有 done 算完成；failed/timeout/stalled 都有一个要报给 Mind 的原因。 */
+export function taskOutcome(job) {
+  const state = typeof job?.state === 'string' ? job.state : null
+  const stopReason = typeof job?.stopReason === 'string' && job.stopReason !== '' ? job.stopReason : null
+  const diagnostic = typeof job?.diagnostic === 'string' && job.diagnostic !== '' ? job.diagnostic : null
+  const failed = state === 'failed' || state === 'timeout' || state === 'stalled'
+  return {
+    state,
+    stopReason,
+    diagnostic,
+    failed,
+    label: failed ? (state === 'timeout' ? '超时' : state === 'stalled' ? '停滞' : '失败') : '完成',
+  }
+}
+
+/** 契约全文：编译要判断「交付了什么」，不能只看被截断的 label。 */
+function contractBlock(job) {
+  const contract = job?.contract ?? {}
+  const lines = [
+    `目标：${contract.goal ?? job?.label ?? '（未记录）'}`,
+    `交付物：${contract.deliverables ?? '（未记录）'}`,
+    `验收：${contract.acceptance ?? '（未记录）'}`,
+    `验收样例：${contract.acceptanceSample ?? '（未记录）'}`,
+    `边界：${contract.boundary ?? '（未记录）'}`,
+    `预算：${contract.budget ?? '（未记录）'}`,
+  ]
+  return lines.join('\n')
+}
 
 /** 从模型输出里抽 JSON（容忍代码围栏与前后废话）。 */
 export function parseCompileOutput(text) {
@@ -74,7 +104,9 @@ export function fallbackPreview(job, claim, question, rawText = null) {
     refs: [job.id],
     loops: [job.loopId],
     branch: job.branchId ?? null,
-    detail: text === '' ? null : ['## Operator 原始报告', text.slice(0, 20_000)].join('\n'),
+    jobId: job.id,
+    // 原文是证据：长文交给 engine.deliverNote 落详情仓，这里不截断。
+    detail: text === '' ? null : ['## Operator 原始报告', text].join('\n'),
   }
 }
 
@@ -83,8 +115,13 @@ export function resolveModel(ctx, engine, config) {
   if (configured?.provider !== undefined && configured?.model !== undefined) {
     return { provider: String(configured.provider), model: String(configured.model) }
   }
-  const selection = engine?.modelHint
-  if (selection?.provider !== undefined && selection?.model !== undefined) return selection
+  try {
+    const hint = engine?.modelHint
+    const selection = typeof hint === 'function' ? hint() : hint
+    if (selection?.provider !== undefined && selection?.model !== undefined) return selection
+  } catch {
+    // Older hosts can still use the default model when no session selection can be read.
+  }
   try {
     const current = ctx.get('agentDefaultModel')?.currentSelection?.()
     if (current?.provider !== undefined && current?.model !== undefined) {
@@ -102,7 +139,14 @@ export function resolveModel(ctx, engine, config) {
  */
 export async function compileResult({ ctx, engine, job, resultText, config, warn }) {
   const text = String(resultText ?? '').trim()
-  if (text === '') return fallbackPreview(job, `「${clip(job.contract?.goal ?? job.label)}」没有产出`, '要不要重试？')
+  const outcome = taskOutcome(job)
+  const goal = clip(job.contract?.goal ?? job.label)
+  if (text === '') {
+    const claim = outcome.failed
+      ? `「${goal}」${outcome.label}${outcome.stopReason === null ? '' : `（${outcome.stopReason}）`}，没有产出`
+      : `「${goal}」没有产出`
+    return fallbackPreview(job, claim, '要不要重试？')
+  }
 
   const llm = (() => {
     try {
@@ -113,8 +157,12 @@ export async function compileResult({ ctx, engine, job, resultText, config, warn
   })()
   const model = resolveModel(ctx, engine, config)
   if (llm === undefined || model === undefined) {
-    return fallbackPreview(job, `「${clip(job.contract?.goal ?? job.label)}」有结果了`, '要不要看原始结果？', text)
+    const claim = outcome.failed
+      ? `「${goal}」${outcome.label}${outcome.stopReason === null ? '' : `（${outcome.stopReason}）`}，有部分产出`
+      : `「${goal}」有结果了`
+    return fallbackPreview(job, claim, outcome.failed ? '要不要看部分结果，或重试？' : '要不要看原始结果？', text)
   }
+  const utterances = engine?.relevantUtterances?.(`${job.contract?.goal ?? job.label}\n${text}`, { recent: 4, similar: 4 }) ?? []
 
   const ask = async (reminder) => {
     let out = ''
@@ -129,9 +177,14 @@ export async function compileResult({ ctx, engine, job, resultText, config, warn
             {
               type: 'text',
               text: [
-                `## Contract goal\n${job.contract?.goal ?? job.label}`,
+                `## Contract\n${contractBlock(job)}`,
+                `## Task outcome\nstate: ${outcome.state ?? 'unknown'}（${outcome.label}）${
+                  outcome.stopReason === null ? '' : `\nstopReason: ${outcome.stopReason}`
+                }${outcome.diagnostic === null ? '' : `\ndiagnostic: ${outcome.diagnostic}`}\n${
+                  outcome.failed ? '这个任务没有正常完成；如果下面有文本，它只是部分产出。' : ''
+                }`,
                 `## Mind 对用户说过的话（含较早的；可能是 claim，也可能说错）\n${
-                  (engine?.relevantUtterances?.(`${job.contract?.goal ?? job.label}\n${text}`, { recent: 4, similar: 4 }) ?? [])
+                  utterances
                     .map((entry) => (typeof entry === 'string' ? entry : `${entry.id}｜${entry.text}`))
                     .map((line) => `- ${line}`)
                     .join('\n') || '（无）'
@@ -181,32 +234,56 @@ export async function compileResult({ ctx, engine, job, resultText, config, warn
     }
   }
 
+  const rawDetail = ['## Operator 原始报告', text].join('\n')
+  const outcomeDetail = `## 任务结果\nstate: ${outcome.state ?? 'unknown'}（${outcome.label}）${
+    outcome.stopReason === null ? '' : `\nstopReason: ${outcome.stopReason}`
+  }${outcome.diagnostic === null ? '' : `\ndiagnostic: ${outcome.diagnostic}`}`
+
   if (parsed === null) {
-    const note = fallbackPreview(job, `「${clip(job.contract?.goal ?? job.label)}」有结果了`, '要不要看原始结果？', text)
+    const claim = outcome.failed
+      ? `「${goal}」${outcome.label}${outcome.stopReason === null ? '' : `（${outcome.stopReason}）`}，有部分产出`
+      : `「${goal}」有结果了`
+    const note = fallbackPreview(job, claim, outcome.failed ? '要不要看部分结果，或重试？' : '要不要看原始结果？', text)
     note.why = `compile:fallback (${failure ?? 'unknown'})`
     return note
   }
 
-  if (parsed.kind === 'absorb') {
+  const cited = parsed.contradicts && parsed.contradictStatement !== ''
+    ? utterances.find((entry) => typeof entry?.id === 'string' &&
+      (parsed.contradictsUtterance === '' || entry.id === parsed.contradictsUtterance) &&
+      entry.text?.includes(parsed.contradictStatement))
+    : undefined
+  const contradiction = cited === undefined ? null : { utteranceId: cited.id, statement: parsed.contradictStatement }
+  if (parsed.kind === 'absorb' && contradiction === null && !outcome.failed) {
     return {
       kind: 'absorb',
       claim: parsed.claim,
       why: 'compile:no-signal',
       conf: parsed.conf,
-      refs: [],
+      refs: [job.id],
       loops: [],
-      detail: null,
+      branch: job.branchId ?? null,
+      jobId: job.id,
+      // 即使这次没有可上报的变化，原始报告也要能回查：摘要不能是唯一记录。
+      detail: [parsed.detail ?? '', '', outcomeDetail, '', rawDetail].filter((part) => part !== '').join('\n').trim(),
     }
   }
 
+  const claim = outcome.failed
+    ? `O-${job.id} 未完成（${outcome.stopReason ?? outcome.state ?? 'unknown'}）${parsed.claim === '' ? '' : `：${parsed.claim}`}`
+    : parsed.claim
   return {
     kind: 'preview',
-    claim: parsed.claim,
-    why: 'compile:operator-result',
-    conf: parsed.conf,
-    refs: [job.id],
+    claim,
+    why: outcome.failed ? 'compile:operator-failed' : 'compile:operator-result',
+    conf: outcome.failed ? (parsed.conf === 'high' ? 'mid' : parsed.conf) : parsed.conf,
+    refs: contradiction === null ? [job.id] : [job.id, contradiction.utteranceId],
     loops: [job.loopId],
-    question: parsed.question ?? '要不要看看结果？',
-    detail: [parsed.detail, '', '## Operator 原始报告', text.slice(0, 20_000)].filter(Boolean).join('\n').trim(),
+    branch: job.branchId ?? null,
+    newConclusion: contradiction !== null,
+    contradiction,
+    jobId: job.id,
+    question: parsed.question ?? (outcome.failed ? '要不要看具体停在哪，或重试？' : '要不要看看结果？'),
+    detail: [parsed.detail ?? '', '', outcomeDetail, '', rawDetail].filter((part) => part !== '').join('\n').trim(),
   }
 }

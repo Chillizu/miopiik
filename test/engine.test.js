@@ -45,7 +45,7 @@ test('观测：只收用户真人消息与助手最终消息，append-only', asy
   }
 })
 
-test('开环：登记、L3 可见、闭合后消失，且跨回放存活', async () => {
+test('开环：登记、进 sections、闭合后消失，且跨回放存活', async () => {
   const ctx = await fixture()
   try {
     const loop = await ctx.engine.addLoop({
@@ -54,10 +54,13 @@ test('开环：登记、L3 可见、闭合后消失，且跨回放存活', async
       closureCondition: '定下展示规则',
     })
     assert.equal(loop.id, 'L-1')
-    assert.match(ctx.engine.l3Text(), /展示时机还没定/)
+    let snapshot = ctx.engine.assembleL3()
+    assert.ok(snapshot.sections.loops.some((entry) => entry.text === '展示时机还没定'))
+    assert.doesNotMatch(snapshot.text, /展示时机还没定/, '开环留在账本/sections，不塞进 L3 文本')
 
     await ctx.engine.closeLoop('L-1', { reason: '已定' })
-    assert.doesNotMatch(ctx.engine.l3Text(), /展示时机还没定/)
+    snapshot = ctx.engine.assembleL3()
+    assert.equal(snapshot.sections.loops.length, 0)
 
     const reopened = await openStore(ctx.dir, 'session-1')
     assert.equal(reopened.state.loops.get('L-1').status, 'closed')
@@ -83,7 +86,8 @@ test('老化→休眠→投递预览：结尾是开环改写的疑问句，且�
     await ctx.engine.finishTurn(3)
     view = ctx.engine.inboxView()
     assert.equal(view.previews.length, 1, '同一开环只投递一条待读预览')
-    assert.match(ctx.engine.l3Text(), /收件箱待读/)
+    assert.match(ctx.engine.l3Text(), /\[简报\] I-1[^\n]*→ [^\n]*[？?]/)
+    assert.doesNotMatch(ctx.engine.l3Text(), /\[需你决定\]/)
 
     const reopened = await openStore(ctx.dir, 'session-1')
     assert.equal(reopened.state.inbox.size, 1)
@@ -225,11 +229,11 @@ test('交接简报：Mind 写、Ink 存；隔夜后在 L3 顶部出现（开工�
     // 当天：L3 不该出现简报（简报是给明天的自己）
     assert.doesNotMatch(ctx.engine.l3Text(), /交接简报/)
 
-    // 隔夜：L3 顶部出现简报与「下步」
+    // 隔夜：L3 顶部出现一行历史
     ctx.advance(DAY)
     const l3 = ctx.engine.l3Text()
-    assert.match(l3, /交接简报/)
-    assert.match(l3, /下步（你昨天想的）：想先聊展示时机/)
+    assert.match(l3, /\[历史\] 交接简报/)
+    assert.match(l3, /想先聊展示时机/)
   } finally {
     await ctx.cleanup()
   }
@@ -324,7 +328,7 @@ test('无损存储：观测文本不按 4000 字截断', async () => {
   }
 })
 
-test('L3：收件箱预览带结尾问题，顺序为简报→收件箱→开环', async () => {
+test('L3：隔夜交接在普通收件箱预览之前，普通预览保留接话问题', async () => {
   const ctx = await fixture()
   try {
     await ctx.engine.saveBriefing({ progress: '推进了一点', next: '想先聊展示' })
@@ -341,10 +345,11 @@ test('L3：收件箱预览带结尾问题，顺序为简报→收件箱→开环
     })
     const l3 = ctx.engine.l3Text()
     assert.match(l3, /→ 要不要看？/)
-    const iBrief = l3.indexOf('交接简报')
-    const iInbox = l3.indexOf('收件箱待读')
-    const iLoops = l3.indexOf('悬着的事：活跃')
-    assert.ok(iBrief < iInbox && iInbox < iLoops, `顺序不对：${iBrief}/${iInbox}/${iLoops}`)
+    const iHistory = l3.indexOf('[历史]')
+    const iPreview = l3.indexOf('[简报] I-1')
+    assert.ok(iHistory >= 0 && iPreview > iHistory, `历史应在简报预览之前：${iHistory}/${iPreview}`)
+    assert.doesNotMatch(l3, /\[需你决定\]/)
+    assert.doesNotMatch(l3, /悬着的事|收件箱待读/)
   } finally {
     await ctx.cleanup()
   }
@@ -394,9 +399,9 @@ test('简报：超过一屏拒绝；隔夜更新追加且不覆盖原句；L3 �
     await ctx.engine.appendBriefingUpdate('凌晨 Operator 跑完了，结论在 I-1')
     ctx.advance(DAY)
     const l3 = ctx.engine.l3Text()
-    assert.match(l3, /交接简报/)
+    assert.match(l3, /\[历史\] 交接简报/)
     assert.match(l3, /隔夜更新：凌晨 Operator 跑完了/)
-    assert.match(l3, /下步（你昨天想的）：补草稿区/)
+    assert.match(l3, /补草稿区/)
   } finally {
     await ctx.cleanup()
   }
@@ -412,7 +417,7 @@ test('硬断：跨天但没有收工简报时，L3 要求先承认断点', async
     await ctx.engine.queue
     ctx.advance(DAY)
     const l3 = ctx.engine.l3Text()
-    assert.match(l3, /没有收工简报——先承认断点/)
+    assert.match(l3, /没有收工简报/)
   } finally {
     await ctx.cleanup()
   }
@@ -496,9 +501,9 @@ test('硬断事后折叠：跨天无简报时自动整理盘外素材，并在 L
     assert.match(materials.loops, new RegExp(loop.id))
 
     const l3 = ctx.engine.l3Text()
-    assert.match(l3, /没有收工简报——先承认断点/)
-    assert.match(l3, /盘外素材·推进：好，明天见/)
-    assert.match(l3, /盘外素材·悬着/)
+    assert.match(l3, /没有收工简报/)
+    assert.match(l3, /盘外素材：好，明天见/)
+    assert.doesNotMatch(l3, /盘外素材·悬着/)
   } finally {
     await ctx.cleanup()
   }
@@ -596,7 +601,7 @@ test('收工信号：用户道别 → 下一轮 L3 提醒写交接；写了简�
     const l3 = ctx.engine.l3Text()
     assert.match(l3, /这次对话像是在收工/)
     assert.match(l3, /先这样，明天再说/)
-    assert.match(l3, /ink_brief save/)
+    assert.match(l3, /要写交接吗/)
 
     await ctx.engine.saveBriefing({ progress: '做完了分支切片', next: '接着做草稿态派发' })
     assert.doesNotMatch(ctx.engine.l3Text(), /这次对话像是在收工/)
@@ -722,7 +727,7 @@ test('对话编译静默落账：applyConversationCompile 直接写事实与开�
 
     const note = await ctx.engine.applyConversationCompile({
       claims: [
-        { claim: '模型默认继承会话，也可单独配置', refs: ['U-2'], conf: 'mid', supersedes: oldFact.id },
+        { claim: '模型默认继承会话，也可单独配置', refs: ['U-2'], conf: 'mid', status: 'decided', supersedes: oldFact.id },
       ],
       loops: [
         { type: 'promise', text: '补一份跨天恢复测试', pointer: 'U-3', closureCondition: '测试通过' },
@@ -744,9 +749,9 @@ test('对话编译静默落账：applyConversationCompile 直接写事实与开�
     assert.equal(activeLoopList.length, 2)
     assert.equal(ctx.engine.state.loops.get(existingLoop.id).suggestedClose, true, '仅标疑似已解，不越权闭合')
 
-    const l3 = ctx.engine.l3Text()
-    assert.match(l3, /（Ink 提示：看似已解）/)
-    assert.match(l3, /已定结论：\[F-2\] 模型默认继承会话，也可单独配置/)
+    const snapshot = ctx.engine.assembleL3()
+    assert.ok(snapshot.sections.facts.some((fact) => fact.claim === '模型默认继承会话，也可单独配置'))
+    assert.doesNotMatch(snapshot.text, /已定结论|Ink 提示/)
   } finally {
     await ctx.cleanup()
   }
@@ -757,8 +762,8 @@ test('低置信闸门：conf=low 的结论不落事实卡，逐条投收件箱�
   try {
     const note = await ctx.engine.applyConversationCompile({
       claims: [
-        { claim: '网关大概率下周上线', refs: ['U-2'], conf: 'low', supersedes: '' },
-        { claim: '接口形态还没想清楚', refs: ['U-3'], conf: 'low', supersedes: '' },
+        { claim: '网关大概率下周上线', refs: ['U-2'], conf: 'low', status: 'decided', supersedes: '' },
+        { claim: '接口形态还没想清楚', refs: ['U-3'], conf: 'low', status: 'decided', supersedes: '' },
       ],
       loops: [],
       closedLoops: [],
@@ -780,6 +785,9 @@ test('低置信闸门：conf=low 的结论不落事实卡，逐条投收件箱�
     assert.equal(view.previews.length, 2, '每条低置信结论一条待读预览')
     assert.ok(view.previews.every((entry) => entry.item.claim.startsWith('后台整理出一条没把握的结论：')))
     assert.ok(view.previews.every((entry) => entry.item.question === '要不要立为已定结论？'))
+    const l3 = ctx.engine.l3Text()
+    assert.match(l3, /\[简报\].*后台整理出一条没把握的结论/u)
+    assert.doesNotMatch(l3, /\[需你决定\]/u)
 
     // 流水里低置信投递行留痕可查：kind 与 why 可辨
     const trace = ctx.engine.state.notes.filter((entry) => entry.why === 'compile:low-confidence')
@@ -803,7 +811,7 @@ test('低置信闸门只作用于 claims：同批 loops 照旧登记、closedLoo
     const existingLoop = await ctx.engine.addLoop({ text: '是否默认继承会话模型', type: 'pending-option' })
 
     const note = await ctx.engine.applyConversationCompile({
-      claims: [{ claim: '接口形态还没想清楚', refs: ['U-3'], conf: 'low', supersedes: '' }],
+      claims: [{ claim: '接口形态还没想清楚', refs: ['U-3'], conf: 'low', status: 'decided', supersedes: '' }],
       loops: [{ type: 'promise', text: '补一份跨天恢复测试', pointer: 'U-3', closureCondition: '测试通过' }],
       closedLoops: [existingLoop.id],
       question: '',
@@ -831,7 +839,7 @@ test('回归钉住：未标注 conf 的对话结论照旧静默落账，低置�
   try {
     // 形状取自 parseConversationOutput 对未标注 claim 的真实产出（conf: null, supersedes: ''）
     const note = await ctx.engine.applyConversationCompile({
-      claims: [{ claim: '模型默认继承会话，也可单独配置', refs: ['U-2'], conf: null, supersedes: '' }],
+      claims: [{ claim: '模型默认继承会话，也可单独配置', refs: ['U-2'], conf: null, status: 'decided', supersedes: '' }],
       loops: [],
       closedLoops: [],
       question: '',
@@ -850,7 +858,7 @@ test('回归钉住：未标注 conf 的对话结论照旧静默落账，低置�
 
     // 连 conf 键都不带的裸输入也照旧静默落账（任何调用方都不被闸门误伤）
     await ctx.engine.applyConversationCompile({
-      claims: [{ claim: '用户拍板走收件箱方案', refs: ['U-1'] }],
+      claims: [{ claim: '用户拍板走收件箱方案', refs: ['U-1'], status: 'decided' }],
       loops: [],
       closedLoops: [],
       question: '',
@@ -867,8 +875,8 @@ test('混合批次：低置信投收件箱、未标注的照旧落账，absorb �
   try {
     const note = await ctx.engine.applyConversationCompile({
       claims: [
-        { claim: '用户确认走收件箱方案', refs: ['U-1'], conf: null, supersedes: '' },
-        { claim: '网关上线时间还没谱', refs: ['U-3'], conf: 'low', supersedes: '' },
+        { claim: '用户确认走收件箱方案', refs: ['U-1'], conf: null, status: 'decided', supersedes: '' },
+        { claim: '网关上线时间还没谱', refs: ['U-3'], conf: 'low', status: 'decided', supersedes: '' },
       ],
       loops: [],
       closedLoops: [],
@@ -908,6 +916,269 @@ test('收工告别最后一轮悖论：道别回合当场生成今日盘外素�
     const materials = ctx.engine.state.briefings.find((record) => record.kind === 'auto-materials')
     assert.ok(materials !== undefined, '道别回合结束时应立即备好盘外素材')
     assert.match(materials.progress, /晚安，明天继续/)
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
+test('MIO-50：并发创建开环/草稿/分支各自拿到独立编号，重开后都保留', async () => {
+  const ctx = await fixture()
+  try {
+    const [l1, l2] = await Promise.all([
+      ctx.engine.addLoop({ text: '并发开环一', type: 'promise' }),
+      ctx.engine.addLoop({ text: '并发开环二', type: 'promise' }),
+    ])
+    assert.deepEqual([l1.id, l2.id].sort(), ['L-1', 'L-2'])
+    const [d1, d2] = await Promise.all([
+      ctx.engine.addDraft({ title: '并发草稿一' }),
+      ctx.engine.addDraft({ title: '并发草稿二' }),
+    ])
+    assert.deepEqual([d1.id, d2.id].sort(), ['P-1', 'P-2'])
+    const [b1, b2] = await Promise.all([
+      ctx.engine.openBranch({ label: '并发分支一' }),
+      ctx.engine.openBranch({ label: '并发分支二' }),
+    ])
+    assert.deepEqual([b1.id, b2.id].sort(), ['B-1', 'B-2'])
+
+    const reopened = await openStore(ctx.dir, 'session-1')
+    assert.equal(reopened.state.loops.size, 2)
+    assert.equal(reopened.state.drafts.size, 2)
+    assert.equal(reopened.state.branches.size, 2)
+    for (const id of ['L-1', 'L-2', 'P-1', 'P-2', 'B-1', 'B-2']) {
+      assert.ok(
+        reopened.state.loops.has(id) || reopened.state.drafts.has(id) || reopened.state.branches.has(id),
+        `${id} 重放后仍应找得到`,
+      )
+    }
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
+test('MIO-51：会话不重开、跨过午夜也生成上一日盘外素材', async () => {
+  const ctx = await fixture()
+  try {
+    ctx.engine.observe({
+      type: 'user/message',
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: '今天先做这个' }] },
+    })
+    await ctx.engine.queue
+    ctx.advance(DAY)
+    ctx.engine.observe({
+      type: 'user/message',
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: '第二天继续' }] },
+    })
+    await ctx.engine.queue
+    await ctx.engine.finishTurn(2)
+    const materials = ctx.engine.state.briefings.filter((record) => record.kind === 'auto-materials')
+    assert.equal(materials.length, 1)
+    assert.equal(materials[0].day, Math.floor(T0 / DAY), '折的是上一日')
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
+test('MIO-52：相邻回合快速到来时，工具结果仍归实际发生的回合', async () => {
+  const ctx = await fixture()
+  try {
+    ctx.engine.observe({ type: 'turn/start', data: { turn: 1 } })
+    ctx.engine.observe({
+      type: 'user/message',
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: '第一轮' }] },
+    })
+    ctx.engine.observe({
+      type: 'tool/result',
+      data: { message: { content: [{ type: 'text', text: '第一轮的工具结果' }] } },
+    })
+    // 结果还在队列里时，下一轮立刻开始。
+    ctx.engine.observe({ type: 'turn/start', data: { turn: 2 } })
+    await ctx.engine.queue
+    const tool = ctx.engine.state.observations.find((entry) => entry.kind === 'tool')
+    assert.equal(tool.turn, 1, '不能记到下一轮')
+
+    // 事件自带 turn 时以事件为准。
+    ctx.engine.observe({
+      type: 'tool/result',
+      data: { turn: 1, message: { content: [{ type: 'text', text: '带 turn 的结果' }] } },
+    })
+    await ctx.engine.queue
+    const tagged = ctx.engine.state.observations.filter((entry) => entry.kind === 'tool').at(-1)
+    assert.equal(tagged.turn, 1)
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
+test('MIO-53：疑似已解提示落账，重开后仍保留', async () => {
+  const ctx = await fixture()
+  try {
+    const loop = await ctx.engine.addLoop({ text: '这条看起来已经解决了', type: 'promise' })
+    await ctx.engine.applyConversationCompile({ closedLoops: [loop.id], claims: [], loops: [] })
+    assert.equal(ctx.engine.state.loops.get(loop.id).suggestedClose, true)
+
+    const reopened = new Engine({ store: await openStore(ctx.dir, 'session-1'), sessionId: 'session-1', now: () => T0 })
+    assert.equal(reopened.state.loops.get(loop.id).suggestedClose, true)
+    assert.equal(reopened.state.loops.get(loop.id).status, 'active', '只提示，不自动闭合')
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
+test('MIO-55：子分支从父分支长出，关系重放，结论可汇到父分支', async () => {
+  const ctx = await fixture()
+  try {
+    const parent = await ctx.engine.openBranch({ label: '父分支' })
+    const child = await ctx.engine.openBranch({ label: '子分支', forkedFrom: parent.id })
+    assert.equal(child.forkedFrom, parent.id)
+    await assert.rejects(() => ctx.engine.openBranch({ label: '孙分支', forkedFrom: child.id }), /只支持一层子分支/)
+
+    const merged = await ctx.engine.mergeBranch(child.id, { claim: '子分支的结论' })
+    assert.equal(merged.branch.status, 'merged')
+    const parentAfter = ctx.engine.state.branches.get(parent.id)
+    assert.equal(parentAfter.childMerges.length, 1)
+    assert.equal(parentAfter.childMerges[0].branchId, child.id)
+    assert.equal(parentAfter.childMerges[0].noteId, merged.note.id)
+    assert.ok(merged.note.refs.includes(parent.id), '汇回笔记要带上父分支指针')
+
+    const reopened = new Engine({ store: await openStore(ctx.dir, 'session-1'), sessionId: 'session-1', now: () => T0 })
+    assert.equal(reopened.state.branches.get(child.id).forkedFrom, parent.id)
+    assert.equal(reopened.state.branches.get(parent.id).childMerges.length, 1)
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
+test('MIO-65：已合并/放弃分支的再次操作不重复投递、不覆写结论；晚到结果只记账', async () => {
+  const ctx = await fixture()
+  try {
+    const mergedBranch = await ctx.engine.openBranch({ label: '会被合并的分支' })
+    const first = await ctx.engine.mergeBranch(mergedBranch.id, { claim: '原结论' })
+    const again = await ctx.engine.mergeBranch(mergedBranch.id, { claim: '新结论' })
+    assert.equal(again.alreadyMerged, true)
+    assert.equal(again.note, null)
+    assert.equal(again.branch.mergedInto, first.note.id)
+    assert.equal(ctx.engine.state.notes.filter((note) => note.branch === mergedBranch.id).length, 1)
+    await assert.rejects(() => ctx.engine.abandonBranch(mergedBranch.id), /已合并/)
+
+    const abandoned = await ctx.engine.openBranch({ label: '会被放弃的分支' })
+    await ctx.engine.abandonBranch(abandoned.id, { reason: '不做了' })
+    const secondAbandon = await ctx.engine.abandonBranch(abandoned.id)
+    assert.equal(secondAbandon.status, 'abandoned')
+    await assert.rejects(() => ctx.engine.mergeBranch(abandoned.id, { claim: '不该汇回' }), /已放弃/)
+
+    const before = ctx.engine.state.branches.get(mergedBranch.id).mergedInto
+    const late = await ctx.engine.recordLateBranchResult({ branchId: mergedBranch.id, jobId: 'J-9', text: '关机后才跑完的产出' })
+    assert.equal(late.why, 'branch:late-result')
+    assert.equal(ctx.engine.state.branches.get(mergedBranch.id).mergedInto, before, '晚到结果不得覆写原结论指针')
+    assert.equal(ctx.engine.state.branches.get(mergedBranch.id).lateResults.length, 1)
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
+test('MIO-42：跨天交接带未结事项短索引，不把开环原文塞进 L3', async () => {
+  const ctx = await fixture()
+  try {
+    await ctx.engine.saveBriefing({ progress: '推进了一点', next: '继续做' })
+    const loop = await ctx.engine.addLoop({ text: '一个悬着的事', type: 'promise' })
+    ctx.advance(DAY)
+    const l3 = ctx.engine.l3Text()
+    assert.match(l3, new RegExp(`\\[历史\\] 未结：${loop.id}`))
+    assert.doesNotMatch(l3, /一个悬着的事/)
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
+test('MIO-46：未配置时不自动投递；空闲只作为 L3 参考信号，显式旧开关仍可用', async () => {
+  const ctx = await fixture()
+  try {
+    const loop = await ctx.engine.addLoop({ text: '空闲时可以提起的事', type: 'forming-intent' })
+    ctx.engine.observe({
+      type: 'user/message',
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: '我先去忙' }] },
+    })
+    await ctx.engine.queue
+    ctx.advance(31 * 60 * 1000)
+    assert.equal(await ctx.engine.checkIdle(), null, '默认不自动投递')
+    assert.equal(ctx.engine.inboxView({ all: true }).previews.length, 0)
+    assert.match(ctx.engine.l3Text(), /\[参考\] 已安静约 31 分钟/)
+    assert.ok(ctx.engine.l3Text().includes(loop.id))
+
+    // 旧开关显式打开：保留原来的预览行为。
+    const legacyStore = await openStore(ctx.dir, 'session-legacy')
+    const legacy = new Engine({
+      store: legacyStore,
+      sessionId: 'session-legacy',
+      now: () => T0,
+      config: { proactiveIdle: true, proactiveIdleMs: 30 * 60 * 1000 },
+    })
+    await legacy.addLoop({ text: '旧开关也要有候选', type: 'forming-intent' })
+    legacy.observe({
+      type: 'user/message',
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: '先这样' }] },
+    })
+    await legacy.queue
+    legacy.now = () => T0 + 31 * 60 * 1000
+    assert.ok(await legacy.checkIdle(), '显式开旧开关时仍应投递')
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
+test('MIO-64：状态里有可观测的余量信号，缓存命中明确标未暴露；接近上限时 L3 提示', async () => {
+  const ctx = await fixture()
+  try {
+    const status = ctx.engine.status()
+    assert.ok(status.context.l3Chars >= 0)
+    assert.equal(status.context.head.max, 2000)
+    assert.equal(status.context.tail.limit, 24)
+    assert.equal(status.context.cacheRead, null)
+    assert.match(status.context.cacheReadNote, /不要用字符数代替缓存命中/)
+
+    // 宿主实际报告 usage 时，缓存命中按真实 input/cacheRead 计算。
+    ctx.engine.observe({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        usage: { inputTokens: 321, outputTokens: 236, totalTokens: 30381, cacheReadTokens: 29824 },
+        message: { content: [{ type: 'text', text: '带用量的回复' }] },
+      },
+    })
+    await ctx.engine.queue
+    const measured = ctx.engine.status().context
+    assert.equal(measured.cacheRead, 29824)
+    assert.equal(measured.cacheHitRatio, 0.989)
+    assert.equal(measured.usage.inputTokens, 321)
+
+    for (let i = 0; i < 18; i += 1) {
+      await ctx.engine.appendInkContext({ kind: 'action', text: `动作 ${i}` })
+    }
+    assert.match(ctx.engine.renderL3().text, /Ink 上下文接近上限/)
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
+test('MIO-54：缺省状态只登记待确认开环，不落事实卡；明确 decided 才落账', async () => {
+  const ctx = await fixture()
+  try {
+    await ctx.engine.applyConversationCompile({
+      claims: [
+        { claim: 'We might go with the inbox approach', refs: ['U-1'] },
+        { claim: '用户明确拍板走收件箱', refs: ['U-1'], status: 'decided' },
+      ],
+      loops: [],
+      closedLoops: [],
+      question: '',
+    })
+    const facts = ctx.engine.listFacts()
+    assert.equal(facts.length, 1)
+    assert.equal(facts[0].claim, '用户明确拍板走收件箱')
+    const loop = ctx.engine.listLoops().find((entry) => entry.status === 'active')
+    assert.ok(loop)
+    assert.match(loop.text, /inbox approach/)
+    assert.ok(['pending-option', 'forming-intent'].includes(loop.type))
   } finally {
     await ctx.cleanup()
   }

@@ -34,7 +34,8 @@ export const DEFAULTS = Object.freeze({
   inkModel: null,
   operatorModel: null,
   conversationCompile: true,
-  proactiveIdle: true,
+  // 旧版自动提议开关：默认关；空闲只作为 L3 参考信号。
+  proactiveIdle: false,
   proactiveIdleMs: 30 * 60 * 1000,
 })
 
@@ -207,6 +208,6 @@ export const ORDINARY_DOCS = Object.freeze([
   ['inkHeadMaxChars', 'Ink 折叠头部摘要字符上限', 2000],
   ['operatorStallMs', 'Operator 无进展停滞阈值（毫秒）', 6 * 60 * 1000],
   ['inkModel', 'Ink 后台编译模型（空为跟随会话）', null],
-  ['proactiveIdle', '空闲时是否让 Ink 提议一版草稿（默认开）', true],
+  ['proactiveIdle', '旧开关：显式开启才在空闲时自动提议（默认关；空闲时长仍作为 Mind 参考信号）', false],
   ['proactiveIdleMs', '空闲多久后提议草稿（毫秒）', 30 * 60 * 1000],
 ])

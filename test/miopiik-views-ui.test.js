@@ -1363,3 +1363,38 @@ test('鱼骨：聚簇布局——一行 = 一轮，同轮动作收进同一行�
     await ctx.cleanup()
   }
 })
+
+test('MIO-44：每个 locale 的 key 只声明一次，英文页签/右栏不被中文覆盖', () => {
+  const source = readFileSync(clientPath, 'utf8')
+  const extract = (marker) => {
+    const at = source.indexOf(marker)
+    assert.ok(at >= 0, `找不到 ${marker}`)
+    const start = source.indexOf('{', at)
+    let depth = 0
+    for (let i = start; i < source.length; i += 1) {
+      if (source[i] === '{') depth += 1
+      else if (source[i] === '}') {
+        depth -= 1
+        if (depth === 0) return source.slice(start, i + 1)
+      }
+    }
+    throw new Error(`${marker} 未闭合`)
+  }
+  const keysOf = (text) => {
+    const counts = new Map()
+    const re = /^\s*'([^']+)':/gmu
+    let match
+    while ((match = re.exec(text)) !== null) counts.set(match[1], (counts.get(match[1]) ?? 0) + 1)
+    return counts
+  }
+  for (const marker of ['const zh = {', 'const en = {']) {
+    const dups = [...keysOf(extract(marker))].filter(([, count]) => count > 1).map(([key]) => key)
+    assert.deepEqual(dups, [], `${marker} 存在重复 key`)
+  }
+  const en = extract('const en = {')
+  for (const key of ['tab.graph', 'tab.list', 'tab.stream', 'rightbar.inbox', 'rightbar.inboxEmpty', 'rightbar.open']) {
+    const line = new RegExp(`'${key.replace('.', '\\.')}': '([^']*)'`, 'u').exec(en)
+    assert.ok(line !== null, `英文 locale 缺 ${key}`)
+    assert.doesNotMatch(line[1], /[\u4e00-\u9fff]/u, `${key} 不应是中文：${line[1]}`)
+  }
+})

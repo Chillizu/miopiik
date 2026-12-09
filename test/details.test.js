@@ -113,7 +113,8 @@ test('工作区级事实：另一个会话写的事实，新会话打开就能�
     const s1 = await openStore(dir, 'session-a')
     const e1 = new Engine({ store: s1, sessionId: 'session-a' })
     const fact = await e1.addFact({ claim: '本地模型用 llmctl 管理', provenance: ['环境'], source: 'user', scope: 'workspace' })
-    assert.equal(fact.id, 'F-1')
+    // 共享事实的 id 必须跨会话唯一：不能再是本地 F-1。
+    assert.match(fact.id, /^F-[0-9a-f]{6}-1$/u)
 
     // 另一个会话（同一个工作区目录）
     const s2 = await openStore(dir, 'session-b')
@@ -278,10 +279,10 @@ test('事实卡不设条数上限，但会算重量并指出疑似重复', async
     assert.ok(added.similar.length > 0, '相似结论应被指出来')
     assert.ok(added.similar[0].score >= 0.6)
 
-    // L3 只有超过 8 条才显示重量，且带疑似重复提示
-    const l3 = engine.l3Text()
-    assert.match(l3, /已定结论：\d+ 条 \/ [\d.]+ KB/)
-    assert.match(l3, /疑似重复/)
+    // 事实不再塞进 L3 文本；sections 保留全量，重量/重复由 Ink 侧统计。
+    const l3 = engine.assembleL3()
+    assert.equal(l3.sections.facts.length, 46)
+    assert.doesNotMatch(l3.text, /已定结论|疑似重复/)
   } finally {
     await rm(root, { recursive: true, force: true })
   }
@@ -311,5 +312,29 @@ test('中间层的连续上下文：回合结束后追加，且在队列内不�
     assert.ok(engine.state.inkTail.length >= 2)
   } finally {
     await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('MIO-32：两个会话的共享事实互不覆盖，重开后都保留', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'miopiik-shared-'))
+  try {
+    const dirA = join(dir, 'sessions', 'a')
+    const dirB = join(dir, 'sessions', 'b')
+    const e1 = new Engine({ store: await openStore(dirA, 'a', { workspaceRoot: dir }), sessionId: 'a' })
+    const e2 = new Engine({ store: await openStore(dirB, 'b', { workspaceRoot: dir }), sessionId: 'b' })
+    const f1 = await e1.addFact({ claim: '会话 A 的共享结论', provenance: ['A'], source: 'ink', scope: 'workspace' })
+    const f2 = await e2.addFact({ claim: '会话 B 的共享结论', provenance: ['B'], source: 'ink', scope: 'workspace' })
+    assert.notEqual(f1.id, f2.id, '不同会话的共享事实不能共用同一个本地编号')
+
+    // 即时视图：A 补读共享文件后能看到 B 写的事实。
+    assert.ok(e1.listFacts().some((fact) => fact.id === f2.id && fact.claim === '会话 B 的共享结论'))
+
+    // 重开 A：两条都还在，且各自可辨认。
+    const reopened = new Engine({ store: await openStore(dirA, 'a', { workspaceRoot: dir }), sessionId: 'a' })
+    const byId = new Map(reopened.listFacts().map((fact) => [fact.id, fact.claim]))
+    assert.equal(byId.get(f1.id), '会话 A 的共享结论')
+    assert.equal(byId.get(f2.id), '会话 B 的共享结论')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
   }
 })

@@ -35,6 +35,8 @@ export function emptyState(sessionId) {
     widgets: [],
     counters: { obs: 0, note: 0, loop: 0, fact: 0, inbox: 0, job: 0, draft: 0, case: 0, branch: 0, fold: 0 },
     epoch: 0,
+    // L3 视图版本：只关心会改变 L3 文本的账本。预装配快照带着这个版本比对。
+    l3Version: 0,
   }
 }
 
@@ -49,6 +51,12 @@ function normalizeBranch(branch) {
   const context = branch?.context ?? {}
   return {
     ...branch,
+    createdBy: branch?.createdBy ?? 'mind',
+    forkedFrom: branch?.forkedFrom ?? 'trunk',
+    intent: branch?.intent ?? null,
+    inspection: branch?.inspection ?? null,
+    childMerges: Array.isArray(branch?.childMerges) ? [...branch.childMerges] : [],
+    lateResults: Array.isArray(branch?.lateResults) ? [...branch.lateResults] : [],
     context: {
       premise: typeof context.premise === 'string' ? context.premise : '',
       quotes: Array.isArray(context.quotes) ? [...context.quotes] : [],
@@ -70,6 +78,17 @@ export function reclassifyLegacyUser(record) {
 
 /** 把一条记录折叠进内存状态。纯函数式（只改传入的 state）。 */
 export function applyRecord(state, log, record) {
+  const affectsL3 =
+    log === 'notes' ||
+    log === 'inbox' ||
+    log === 'loops' ||
+    log === 'facts' ||
+    log === 'jobs' ||
+    log === 'branches' ||
+    log === 'briefings' ||
+    log === 'folds' ||
+    (log === 'ink-context' && (record.op === 'fold' || record.entry?.kind === 'action' || record.entry?.kind === 'digest'))
+  if (affectsL3) state.l3Version = (state.l3Version ?? 0) + 1
   switch (log) {
     case 'observations': {
       // 读时迁移（不改磁盘、保持 append-only）：过滤规则上线前写入的系统注入消息
@@ -97,9 +116,15 @@ export function applyRecord(state, log, record) {
         loop.lastTouchedDay = record.day
         loop.turn = record.turn ?? loop.turn
         loop.epoch = record.epoch ?? loop.epoch
+        // 用户/对话重新碰过这条开环：旧的「看似已解」提示过期。
+        loop.suggestedClose = false
         if (loop.status === 'dormant' || loop.status === 'folded') loop.status = 'active'
+      } else if (record.op === 'suggest-close') {
+        loop.suggestedClose = true
+        loop.suggestedCloseAt = record.at
       } else if (record.op === 'status') {
         loop.status = record.status
+        if (record.status === 'active') loop.suggestedClose = false
       } else if (record.op === 'close') {
         loop.status = 'closed'
         loop.closedAt = record.at
@@ -198,6 +223,15 @@ export function applyRecord(state, log, record) {
           if (!branch.context.facts.includes(id)) branch.context.facts.push(id)
         }
         branch.updatedAt = record.at
+      } else if (record.op === 'intent') {
+        branch.intent = record.intent ?? null
+        branch.updatedAt = record.at
+      } else if (record.op === 'verdict') {
+        branch.verdict = record.verdict ?? null
+        branch.updatedAt = record.at
+      } else if (record.op === 'inspection') {
+        branch.inspection = record.inspection ?? null
+        branch.updatedAt = record.at
       } else if (record.op === 'attach-job') {
         if (!branch.jobs.includes(record.jobId)) branch.jobs.push(record.jobId)
         branch.updatedAt = record.at
@@ -207,6 +241,24 @@ export function applyRecord(state, log, record) {
         branch.mergedInto = record.mergedInto ?? null
         branch.mergedAtTurn = record.turn ?? branch.mergedAtTurn ?? null
         branch.updatedAt = record.at
+        // 子分支汇回父分支：父分支保留一条可查的结论指针，但不替 Mind 决定接回主干。
+        if (record.op === 'merge' && typeof record.parentId === 'string') {
+          const parent = state.branches.get(record.parentId)
+          if (parent !== undefined) {
+            parent.childMerges = Array.isArray(parent.childMerges) ? parent.childMerges : []
+            const exists = parent.childMerges.some((entry) => entry?.branchId === branch.id && entry?.noteId === record.mergedInto)
+            if (!exists) parent.childMerges.push({ branchId: branch.id, noteId: record.mergedInto ?? null, at: record.at })
+          }
+        }
+      } else if (record.op === 'late-result') {
+        branch.lateResults = Array.isArray(branch.lateResults) ? branch.lateResults : []
+        branch.lateResults.push({
+          jobId: record.jobId ?? null,
+          stopReason: record.stopReason ?? null,
+          summary: record.summary ?? '',
+          at: record.at,
+        })
+        if (branch.lateResults.length > 20) branch.lateResults = branch.lateResults.slice(-20)
       }
       return
     }
@@ -230,16 +282,22 @@ export function applyRecord(state, log, record) {
       const proposal = state.folds.get(record.foldId)
       if (proposal === undefined) return
       if (record.op === 'apply-late') {
-        // 边界安全的替换在回合结束后才发生：只补记结果，不改提案状态。
+        // 边界安全的替换在回合结束后才发生：只有成功才转 applied；失败保留 approved 并留原因。
         proposal.appliedSeq = record.appliedSeq ?? null
         proposal.replaceReason = record.reason ?? null
+        if (record.appliedSeq !== null && record.appliedSeq !== undefined) {
+          proposal.status = 'applied'
+          proposal.settledAt = record.at
+          proposal.settledBy = 'mind'
+        }
         return
       }
-      if (record.op === 'apply' || record.op === 'reject') {
-        proposal.status = record.op === 'apply' ? 'applied' : 'rejected'
+      if (record.op === 'apply' || record.op === 'approve' || record.op === 'reject') {
+        proposal.status = record.op === 'apply' ? 'applied' : record.op === 'approve' ? 'approved' : 'rejected'
         proposal.settledAt = record.at
         proposal.settledBy = record.by ?? 'mind'
         proposal.appliedSeq = record.appliedSeq ?? null
+        proposal.replaceReason = record.reason ?? null
         if (typeof record.archive === 'string' && record.archive !== '') proposal.archive = record.archive
       }
       return

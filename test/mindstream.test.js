@@ -50,6 +50,7 @@ const MIND_KINDS = new Set([
   'briefing',
   'briefing.overnight',
   'fold.apply',
+  'fold.approve',
   'fold.reject',
 ])
 
@@ -151,7 +152,7 @@ test('mind 事件流：真账本夹具下 Mind 手笔全收，行形状 {id, at,
       ['draft.settle', 'P-1', '了草稿 P-1（committed）'],
       ['briefing', null, '写交接简报（第 20758 天）'],
       ['briefing.overnight', null, '补隔夜更新'],
-      ['fold.apply', 'A-1', '落折叠 A-1'],
+      ['fold.approve', 'A-1', '批准折叠 A-1'],
       ['branch.abandon', 'B-2', '放弃 B-2'],
       ['inbox.star', 'I-1', '标星 I-1'],
       ['inbox.unstar', 'I-1', '取消星标 I-1'],
@@ -280,15 +281,15 @@ test('mind 事件流：快照 graph.mindEvents 与工作区共享事实口径', 
   let clock = T0
   const engine = new Engine({ store, sessionId: 'session-1', now: () => clock })
   try {
-    await engine.addFact({ claim: '用户说：跨会话也要记得', provenance: ['U-1'], source: 'user', scope: 'workspace' })
+    const fact = await engine.addFact({ claim: '用户说：跨会话也要记得', provenance: ['U-1'], source: 'user', scope: 'workspace' })
     clock += 1000
     await engine.addFact({ claim: '后台推断的共享结论', provenance: ['compile'], scope: 'workspace' })
     await engine.queue
     const rows = engine.backstageSnapshot().graph.mindEvents
     assert.equal(rows.length, 1, '共享账本里只有 source=user 的那条是 Mind 手笔')
     assert.equal(rows[0].kind, 'fact.add')
-    assert.equal(rows[0].id, 'F-1')
-    assert.equal(rows[0].label, '立事实 F-1')
+    assert.equal(rows[0].id, fact.id)
+    assert.equal(rows[0].label, `立事实 ${fact.id}`)
     // 快照与直读同源：graph.mindEvents 就是 collectMindRows 的结果。
     assert.deepEqual(rows, collectMindRows(dir, store.shared?.path ?? null))
   } finally {

@@ -54,7 +54,7 @@ function buildIndex(log, records) {
     if (log === 'inbox' && record.op === 'deliver') index.set(record.item?.id, { claim: record.item?.claim, branchId: record.item?.branchId ?? null })
     if (log === 'jobs' && record.op === 'create') index.set(record.job?.id, { label: record.job?.label, branchId: record.job?.branchId ?? null })
     if (log === 'drafts' && record.op === 'create') index.set(record.draft?.id, { title: record.draft?.title })
-    if (log === 'branches' && record.op === 'create') index.set(record.branch?.id, { label: record.branch?.label })
+    if (log === 'branches' && record.op === 'create') index.set(record.branch?.id, { label: record.branch?.label, createdBy: record.branch?.createdBy ?? 'mind' })
   }
   return index
 }
@@ -78,6 +78,7 @@ function mapRecord(log, record, index, { sharedScope = false } = {}) {
     const hit = index.get(String(id ?? ''))
     return hit?.[field] ?? fallback ?? String(id ?? '')
   }
+  const creatorOf = (id) => index.get(String(id ?? ''))?.createdBy ?? 'mind'
 
   switch (log) {
     case 'notes': {
@@ -227,7 +228,7 @@ function mapRecord(log, record, index, { sharedScope = false } = {}) {
       if (record.op === 'create') {
         const branch = record.branch ?? {}
         const at = branch.createdAt ?? 0
-        return base(at, 'branch.fork', 'mind', branch.label ?? branch.id, [branch.id], {
+        return base(at, 'branch.fork', branch.createdBy === 'ink' ? 'ink' : 'mind', branch.label ?? branch.id, [branch.id], {
           id: branch.id,
           branch: branch.id,
           detail: branch.summary ?? branch.context?.premise ?? null,
@@ -237,10 +238,10 @@ function mapRecord(log, record, index, { sharedScope = false } = {}) {
       const id = record.branchId ?? null
       const label = summaryOf(id, 'label', id)
       if (record.op === 'summary') {
-        return base(at, 'branch.summary', 'mind', label, [id], { id, branch: id, detail: record.summary ?? null })
+        return base(at, 'branch.summary', creatorOf(id) === 'ink' ? 'ink' : 'mind', label, [id], { id, branch: id, detail: record.summary ?? null })
       }
       if (record.op === 'context') {
-        return base(at, 'branch.context', 'mind', label, [id], {
+        return base(at, 'branch.context', creatorOf(id) === 'ink' ? 'ink' : 'mind', label, [id], {
           id,
           branch: id,
           detail: [
@@ -299,7 +300,7 @@ function mapRecord(log, record, index, { sharedScope = false } = {}) {
       }
       const at = record.at ?? 0
       const id = record.foldId ?? null
-      if (record.op === 'apply' || record.op === 'reject') {
+      if (record.op === 'apply' || record.op === 'approve' || record.op === 'reject') {
         return base(at, `fold.${record.op}`, record.by ?? 'mind', `折叠提案 ${id}`, [id], {
           id,
           detail: record.reason ?? (record.appliedSeq ? `appliedSeq: ${record.appliedSeq}` : null),
@@ -393,17 +394,19 @@ const DISPATCH_LOOP_POINTER = /^J-\d+$/u
  *    fold.apply/reject 只认 by==='mind'；
  *  - loop.add 是 Mind 登记开环的手笔，但派发记账（pending-dispatch + J-* 指针）可判定为 Operator，剔除。
  */
-function mapMindRecord(log, record) {
+function mapMindRecord(log, record, { inkBranches = new Set() } = {}) {
   if (record === null || typeof record !== 'object') return null
   switch (log) {
     case 'branches': {
       if (record.op === 'create') {
         const branch = record.branch ?? {}
         if (typeof branch.id !== 'string' || branch.id === '') return null
+        if (branch.createdBy === 'ink') return null
         return mindRow(Number.isFinite(branch.createdAt) ? branch.createdAt : record.at, 'branch.fork', branch.id, `开线 ${branch.id}`, [branch.id])
       }
       const id = typeof record.branchId === 'string' && record.branchId !== '' ? record.branchId : null
       if (id === null) return null
+      if (inkBranches.has(id)) return null
       if (record.op === 'summary') return mindRow(record.at, 'branch.summary', id, `补摘要 ${id}`, [id])
       if (record.op === 'context') return mindRow(record.at, 'branch.context', id, `补上下文 ${id}`, [id])
       if (record.op === 'merge') {
@@ -491,11 +494,18 @@ function mapMindRecord(log, record) {
       return null // auto-materials / closing-signal / hard-break 是 Ink 整理的盘外素材。
     }
     case 'folds': {
-      if (record.op !== 'apply' && record.op !== 'reject') return null // propose/apply-late 是 Ink 的。
+      if (record.op !== 'apply' && record.op !== 'approve' && record.op !== 'reject') return null // propose/apply-late 是 Ink 的。
       if (record.by !== 'mind') return null
       const id = typeof record.foldId === 'string' && record.foldId !== '' ? record.foldId : null
       if (id === null) return mindRow(record.at, `fold.${record.op}`, '', '', [])
-      return mindRow(record.at, `fold.${record.op}`, id, record.op === 'apply' ? `落折叠 ${id}` : `驳回折叠 ${id}`, [id])
+      const label = record.op === 'apply'
+        ? `落折叠 ${id}`
+        : record.op === 'approve'
+          ? `批准折叠 ${id}`
+          : record.op === 'apply-late'
+            ? (record.appliedSeq === null || record.appliedSeq === undefined ? `折叠待应用 ${id}` : `落折叠 ${id}`)
+            : `驳回折叠 ${id}`
+      return mindRow(record.at, `fold.${record.op}`, id, label, [id])
     }
     default:
       return null
@@ -510,6 +520,16 @@ function mapMindRecord(log, record) {
 export function collectMindRows(dir, sharedPath = null) {
   const rows = []
   let seq = 0
+  const inkBranches = new Set()
+  try {
+    for (const record of readLog(join(dir, 'branches.jsonl'))) {
+      if (record.op === 'create' && record.branch?.createdBy === 'ink' && typeof record.branch?.id === 'string') {
+        inkBranches.add(record.branch.id)
+      }
+    }
+  } catch {
+    // 旧账本没有 createdBy：不标 Ink，按旧路径归 Mind。
+  }
   for (const log of MIND_LOGS) {
     let path
     try {
@@ -519,7 +539,7 @@ export function collectMindRows(dir, sharedPath = null) {
       continue
     }
     for (const record of readLog(path)) {
-      const row = mapMindRecord(log, record)
+      const row = mapMindRecord(log, record, { inkBranches })
       if (row !== null) rows.push({ ...row, seq: (seq += 1) })
     }
   }

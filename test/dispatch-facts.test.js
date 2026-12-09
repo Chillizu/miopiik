@@ -25,7 +25,10 @@ async function fixture() {
     dir,
     engine,
     async cleanup() {
-      await rm(dir, { recursive: true, force: true })
+      // Operator 的收尾写入是异步的：先让队列空一拍，再用带重试的 rm 收目录。
+      await engine.queue.catch(() => undefined)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     },
   }
 }

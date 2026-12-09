@@ -50,11 +50,11 @@ test('任务板开卡失败不能阻断派发，且归属在中间层模块', ()
   assert.match(source, /from '\.\/taskboard\.js'/, 'operator 应使用中间层的任务板模块')
 })
 
-test('「做了很多事却没有分支承载」要进 L3 可见性，而不是写成规则', () => {
+test('「做了很多事却没有分支承载」归 Ink 管理，不塞进 L3', () => {
   const engineSource = readFileSync(join(here, '..', 'host', 'engine.js'), 'utf8')
   assert.match(engineSource, /this\.lastWorkload = \{ turn, toolCount, coveredByBranch \}/, '要记录上一轮的工具强度')
-  assert.match(engineSource, /没有分支承载它——如果这已经是一条要推进的线/, 'L3 要摆出这条事实')
-  assert.match(engineSource, /如果只是查一下，忽略这行/, '给 M 留不做判断的自由')
+  assert.doesNotMatch(engineSource, /没有分支承载它——如果这已经是一条要推进的线/, '这条事实留在后台，不再写进 L3')
+  assert.match(engineSource, /renderL3/, 'L3 由三段渲染入口负责')
 })
 
 test('resolveOperatorModel：支持 provider/model 简写、显式 provider+model、config 默认值与空回退', () => {
@@ -77,7 +77,7 @@ test('resolveOperatorModel：支持 provider/model 简写、显式 provider+mode
   assert.equal(resolveOperatorModel({}), null)
 })
 
-function makeMockHarness({ stallMs = 60, timeoutMs = 5000, config = {}, services = {} } = {}) {
+function makeMockHarness({ stallMs = 60, timeoutMs = 5000, config = {}, services = {}, failStart = null } = {}) {
   const listeners = new Map()
   const activations = []
   let resolveActivation
@@ -101,6 +101,7 @@ function makeMockHarness({ stallMs = 60, timeoutMs = 5000, config = {}, services
           list: () => ['subagent'],
           async startActivation(req) {
             activations.push(req)
+            if (failStart !== null) throw new Error(failStart)
             return {
               childId: 'child-session-1',
               result: resultPromise,
@@ -114,6 +115,7 @@ function makeMockHarness({ stallMs = 60, timeoutMs = 5000, config = {}, services
 
   const jobs = new Map()
   const delivered = []
+  const closedLoops = []
   const engine = {
     state: {
       counters: { job: 0, obs: 0 },
@@ -135,7 +137,10 @@ function makeMockHarness({ stallMs = 60, timeoutMs = 5000, config = {}, services
       delivered.push({ note, opts })
     },
     async addDraft() {},
-    async closeLoop() {},
+    async recordAction() {},
+    async closeLoop(id, opts = {}) {
+      closedLoops.push({ id, ...opts })
+    },
   }
 
   const operator = createOperator({
@@ -146,7 +151,7 @@ function makeMockHarness({ stallMs = 60, timeoutMs = 5000, config = {}, services
     services,
   })
 
-  return { ctx, engine, operator, activations, jobs, delivered, resolveActivation }
+  return { ctx, engine, operator, activations, jobs, delivered, closedLoops, resolveActivation }
 }
 
 test('createOperator：传入 model 时向 startActivation 注入 request.agentOptions 并记录 job.model', async () => {
@@ -271,4 +276,82 @@ test('assertAllowedOperatorModel 与 createOperator：遵循 DSH subagentModelSe
       services: servicesDisabled,
     }),
   )
+})
+
+
+test('Ink 试做生产入口：turn/end 后经 engine.queue 走 dispatchDueTrials', () => {
+  const source = readFileSync(join(here, '..', 'index.js'), 'utf8')
+  assert.match(source, /dispatchDueTrials/)
+  assert.match(source, /event\?\.type === 'turn\/end'/)
+  assert.match(source, /engine\.queue/)
+  assert.match(source, /isRootSession\(agent\)/)
+})
+
+test('MIO-35：startActivation 失败时 job 记失败且 pending-dispatch 开环一起收尾', async () => {
+  const h = makeMockHarness({ stallMs: 60_000, failStart: 'subagents 不可用' })
+  await assert.rejects(
+    () =>
+      h.operator.start({
+        agent: { session: { id: 'parent-session-1' } },
+        engine: h.engine,
+        input: {
+          goal: '启动失败也要收尾',
+          deliverables: '无',
+          acceptance: '无',
+          acceptanceSample: '无',
+          boundary: '无',
+          budget: '1 分钟',
+        },
+      }),
+    /subagents 不可用/,
+  )
+  const job = h.jobs.get('J-1')
+  assert.equal(job?.state, 'failed')
+  assert.equal(job?.stopReason, 'start-failed')
+  assert.deepEqual(h.closedLoops, [{ id: 'L-1', reason: 'dispatch:start-failed', by: 'ink' }])
+})
+
+test('MIO-35：超时后状态、备注与提示一致；没有停止入口就不提示去停', async () => {
+  const h = makeMockHarness({ stallMs: 60_000, timeoutMs: 40 })
+  await h.operator.start({
+    agent: { session: { id: 'parent-session-1' } },
+    engine: h.engine,
+    input: {
+      goal: '超时任务',
+      deliverables: '无',
+      acceptance: '无',
+      acceptanceSample: '无',
+      boundary: '无',
+      budget: '1 分钟',
+    },
+  })
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  const job = h.jobs.get('J-1')
+  assert.equal(job?.state, 'timeout')
+  assert.ok(Number.isFinite(job?.endedAt))
+  const note = h.delivered.find((entry) => entry.note?.claim?.includes('超时未回'))?.note
+  assert.ok(note, '超时必须有预览')
+  assert.match(note.question, /换一种做法重试/)
+  assert.match(note.detail, /没有可用的停止入口/)
+  assert.doesNotMatch(note.question, /停掉它/)
+  h.resolveActivation({ stopReason: 'completed', output: [] })
+})
+
+test('MIO-67：alpha.4 的非 completed diagnostic 随任务终态落账', async () => {
+  const h = makeMockHarness({ stallMs: 60_000 })
+  await h.operator.start({
+    agent: { session: { id: 'parent-session-1' } },
+    engine: h.engine,
+    input: { goal: '失败原因要可查', draft: true },
+  })
+  h.resolveActivation({
+    stopReason: 'error',
+    output: [{ type: 'text', text: '部分产出' }],
+    diagnostic: 'provider 请求失败：502',
+  })
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  const job = h.jobs.get('J-1')
+  assert.equal(job?.state, 'failed')
+  assert.equal(job?.stopReason, 'error')
+  assert.equal(job?.diagnostic, 'provider 请求失败：502')
 })

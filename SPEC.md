@@ -110,7 +110,7 @@ Ink 有自己持续存在的上下文，不每轮从磁盘重算——「常驻�
 - **详细 note 进 detail 层，brief 层只留决定 + claim + 指针。**
 - 关于 Operator 的 note 必须从**产物**生成，不能从 Operator 自述生成（自述会污染账本）。
 - **两级翻译**：第一级知识翻译（去术语、留证据）由 Ink 做；第二级处境翻译（放进当前语境、语气、时机）只能由 Mind 做——它需要知道用户在想什么。
-- **对话编译**：回合结束后 Ink 读自己的上下文（近段对话 + 活跃开环 + 活跃事实），产出 `claims / loops / closedLoops` 候选（各上限 3；开环只用 §4.3 六型；closedLoops 只认活跃开环 id；conf 可选，缺省视为未标注）。**没有出处（U-n）不产**；解析不出来或没有东西可产时返回 null，不投降级预览。**出口分两路（2026-11-21 修订：原为收件箱预览）**：模型自标 `conf:"low"` 的结论不静默落账，逐条投收件箱过目（低置信闸门）；未标注与 mid/high 照旧**静默吸收**——落事实卡（`source: ink`、相近去重、可 `supersedes` 失效旧卡），只记一条 `kind: absorb` 的 note，不占收件箱待读位；疑似已解的开环只挂 `suggestedClose` 提示，闭合权仍在 Mind。开关 `conversationCompile`（默认开，热生效），模型沿用 `inkModel`（空=继承会话）。细节与佐证见 §13.1。
+- **对话编译**：回合结束后 Ink 读自己的上下文（近段对话 + 活跃开环 + 活跃事实），产出 `claims / loops / closedLoops` 候选（各上限 3；开环只用 §4.3 六型；closedLoops 只认活跃开环 id；conf 可选，缺省视为未标注；claim 的 status 缺省或无法识别一律按 suggestion（待确认），只有明确写 decided/evidence 且有出处才静默落账）。**没有出处（U-n）不产**；解析不出来或没有东西可产时返回 null，不投降级预览。**出口分两路（2026-11-21 修订：原为收件箱预览）**：模型自标 `conf:"low"` 的结论不静默落账，逐条投收件箱过目（低置信闸门）；未标注与 mid/high 照旧**静默吸收**——落事实卡（`source: ink`、相近去重、可 `supersedes` 失效旧卡），只记一条 `kind: absorb` 的 note，不占收件箱待读位；疑似已解的开环只挂 `suggestedClose` 提示，闭合权仍在 Mind。开关 `conversationCompile`（默认开，热生效），模型沿用 `inkModel`（空=继承会话）。细节与佐证见 §13.1。
 
 ### 3.2 自答 / 上报
 
@@ -235,7 +235,7 @@ L3 之外，Mind 还能从 L3 末尾看到一行鱼骨：「B-1 定位验证：�
 - 折叠是唯一会打断缓存的常规动作 → 必须稀疏、事件驱动、一次摊薄。
 - **账本是数据，上下文只是索引。**
 - 鱼骨天然适合前缀共享：分支 fork 继承主干前缀，边际成本极低。
-- **目标**：Mind 能看见上下文余量，并可以把这件事说出来（「我先把这段收一收」「这个再展开我怕接不住，先记下来」）——压缩从后台清理变成对话的一部分。**现状（2026-11-28）**：L3 只有对话节奏信号（消息长度/确认型回复/停顿/开环数），没有 Mind 自身的上下文余量；见 §13.14。
+- **目标**：Mind 能看见上下文余量，并可以把这件事说出来（「我先把这段收一收」「这个再展开我怕接不住，先记下来」）——压缩从后台清理变成对话的一部分。**现状（2026-12-09）**：`ink_status.context` 给出 L3 字数、Ink head/tail 占用与上限、事实/开环条数；L3 在接近 head/tail 容量时追加一条 `[参考] Ink 上下文接近上限`。宿主 `assistant/message.usage` 报告了用量时，`ink_status.context` 给出 input/cache-read 与命中率（inputTokens 按非缓存输入计）；宿主没报时明确标 `cacheRead: null`，不拿字节数冒充命中率；见 §13.14。
 
 ---
 
@@ -587,7 +587,7 @@ L3 之外，Mind 还能从 L3 末尾看到一行鱼骨：「B-1 定位验证：�
 Mind 的章程合并为九条（`CHARTER`，`host/prompt.js:11-20`；`systemPrompt.section` 注册名 `miopiik:charter`，order 650）。只写结构约定，不写礼貌建议——工具面本身已经限制了能力（`host/prompt.js:4`）：
 
 1. 用户只跟 Mind 说话；Ink 与 Operator 不面向用户。
-2. 工具纪律：**纯讨论零记账**（Ink 在每回合结束静默提炼落账）；L3 所见即全部，回复前不做例行巡检；动手只在拍板或纠偏——派发、对外提交、翻阅未内联详情、修正/闭合 Ink 自动记录的条目。
+2. 工具纪律：**纯讨论零记账**（Ink 在每回合结束静默提炼落账）；L3 是本轮注入的快照，没出现的条目本轮不当作后台为空；要确认再用 ink_status / ink_inbox list / ink_facts list / ink_loops list，但不做例行巡检；动手只在拍板或纠偏——派发、对外提交、翻阅未内联详情、修正/闭合 Ink 自动记录的条目。
 3. 开环只由 Mind 闭合（`ink_loops close/drop`）；Ink 只在 L3 提示「（Ink 提示：看似已解）」。
 4. 派发前自检：一句话复述目标 + 说得出「完成是什么样子」；派发走 `ink_branch` 挂切片，Operator 不拿整个对话。
 5. 草稿态 Mind 自行决定；对外 commit 必须用户点头，只需回答「行/不行」；提交门文字只写用户要判断的那件事，不写自我描述。
@@ -609,12 +609,12 @@ Mind 的章程合并为九条（`CHARTER`，`host/prompt.js:11-20`；`systemProm
 
 | 已知限制 | 现状与佐证 |
 |---|---|
-| `loop.suggestedClose` 不落日志 | `applyConversationCompile` 的 closedLoops 分支只改内存 loop，`loops.jsonl` 没有对应 op 记录（只有赋值、无 `appendRecord`）——重启回放后「看似已解」提示消失。闭合权本就在 Mind，不会产生错误闭合；是否补一条 op 待裁决 |
+| ~~`loop.suggestedClose` 不落日志~~（2026-12-09 已收口） | closedLoops 现在写 `loops.jsonl` 的 `op: suggest-close`，回放恢复提示；touch/重新激活会清掉过期提示，闭合权仍在 Mind |
 | 非 Lead 会话任务板静默跳过 | DSH 共享任务板需要 Lead 会话（会籍）；普通会话开卡被静默跳过，Operator 可见性只有「子会话」与「流水 job 行」（ALIGNMENT-AUDIT §11 已知限制、§16.5 #4，至今未获裁决） |
 | 章程纯提示词约束余量 | 工具面硬限制已成主力，但九条里仍有无技术强制的软约束（ALIGNMENT-AUDIT §16.2 #1，回正中） |
 | Ink 静默写事实的准确性 | 最险的一段已上闸：模型自标 `conf:"low"` 的结论不静默、投收件箱过目（§13.1 低置信闸门，直接回应 §16.2 #2 的预警）。余量仍在：自标有把握的（mid/high/未标注）不经用户过目就进 L3——absorb 落账留痕、可 revise/invalidate、`source=user` 权威更高仍是主兜底，这一环继续盯 |
-| 分支递归未落地 | 原话 seq 15「分支可以进一步递归」；`branches.jsonl` 只有 `forkedAtTurn`，没有父分支字段，`forkedFrom` 永远 `'trunk'`；鱼骨是扇子不是树 |
-| Mind 上下文长度自觉未落地 | 原话 seq 199 #5「我想是不是 M 能意识到上下文长度」；`engine.conversationRhythm()` 只输出消息长度/确认型回复/停顿/开环数，没有 token 或上下文占用信号 |
+| 分支只做一层（2026-12-09 收口一部分） | `openBranch` 接受 `forkedFrom`，子分支汇回时父分支保留 `childMerges` 指针；仍不支持孙分支/无限递归（原话 seq 15 的完整树形未做） |
+| Mind 上下文长度自觉只做了一半（2026-12-09） | `ink_status.context` 与 L3 容量提示给出字数/条数余量；宿主报告的 `usage` 会带 input/cache-read 与命中率，未报告时明确为 null；仍不等于可预估下一轮 token 占用，`conversationRhythm()` 仍只有对话节奏 |
 | Operator 回滚未落地 | 原话 seq 199 #4「阻塞后应该要尝试掰正，或者回退那个 O 的所有动作」；`operator.js` 只投 `[阻塞]` 预览，不撤销 Operator 动作 |
 | 长缺席折周简报未落地 | SPEC §5.1 / §8.3；只有跨天 `detectGap` / `foldDay`，没有「日简报再折成周简报」 |
 | M 侧工具面只硬了一半 | 原话 seq 124 #5「一开始暴露给它的工具就决定它能干什么」；子 agent 被 deny 12 个 `ink_*`，M 仍持有宿主默认执行工具（bash 等），§1.8 的「结构强制」只在 Operator 侧成立 |
@@ -722,7 +722,7 @@ Mind 的章程合并为九条（`CHARTER`，`host/prompt.js:11-20`；`systemProm
 |---|---|---|
 | §1.8 / §11.1 | M 的工具面「结构强制，不靠 prompt」 | Operator 侧结构强制（deny 12 个 `ink_*`）；M 仍持有宿主默认执行工具（bash 等），M 侧只靠章程 + 派发门槛 |
 | §3.5 / §11.1 | 回滚 Operator 动作 | 未实现；守夜只投 `[阻塞]` 预览 |
-| §4.6 | Mind 能看见上下文余量 | 未实现；L3 只有对话节奏信号（消息长度/确认/停顿/开环数） |
+| §4.6 | Mind 能看见上下文余量 | 部分：`ink_status.context` + L3 接近上限提示；真实 token/缓存命中未暴露 |
 | §5.1 / §8.3 | 长缺席折周简报 | 未实现；只有跨天 `detectGap` / `foldDay` |
 | §6 | 双脊、右脊、画布上限 780、看示例、顶栏存在感 | 单左脊 + 分支泳道 + Mind 脊侧细轨；画布随列宽自适应；无「看示例」；入口是 MiOpIIk 功能页 + 右侧栏 Ink 页签 |
 | §6 / §10 | 所见 = 折叠头 + 尾部 12 条 + 编译候选 | 所见 = L3 原文（默认收起）+ 事实/开环/收件箱/Mind 最近动作 |
@@ -734,12 +734,11 @@ Mind 的章程合并为九条（`CHARTER`，`host/prompt.js:11-20`；`systemProm
 
 **仍未落地（按原话，不是偏离）**：
 
-- 分支递归 —— seq 15「分支可以进一步递归」；`host/branches.js` 的 `forkedFrom` 只有默认值 `'trunk'`，没有父分支字段。
-- M 的上下文长度自觉 —— seq 199 #5「我想是不是 M 能意识到上下文长度」；`engine.conversationRhythm()` 只输出对话节奏，没有 token 或上下文占用。
+- 分支完整递归 —— seq 15「分支可以进一步递归」；现支持一层子分支并汇回父分支，孙分支仍显式拒绝。
+- M 的上下文长度自觉 —— seq 199 #5；已有字数/条数余量与容量提示，真实 token 占用与缓存命中仍不可见。
 - 阻塞后回滚 O 的所有动作 —— seq 199 #4「回退那个 O 的所有动作」；`host/operator.js` 守夜注释明写只报不杀、不替 Mind/用户做回滚。
 - 长缺席折周简报 —— SPEC §5.1 / §8.3；只有跨天折叠。
 - 非 Lead 会话任务板 —— 实现期原话（共享任务板是中间层职责；ALIGNMENT-AUDIT §9）；DSH 共享任务板要 Lead 会籍，普通会话静默跳过，待裁决。
-- `suggestedClose` 不落日志 —— 见 §13.8 第一行。
 
 **半做**：自然打断仍靠 Mind 手动 `ink_epoch advance`，没有自动话题切分；折叠替换受 DSH compaction 隔离，失败时只记账、`contextReplaced:false`。
 
@@ -755,6 +754,6 @@ Mind 的章程合并为九条（`CHARTER`，`host/prompt.js:11-20`；`systemProm
 - **派发**：Mind 发起需 Ink 确认；Ink 自发可直接派。异步路径是 propose → verdict 消息 → confirm。
 - **上下文**：`ink-context` 的流 = user → Mind 最终话 → Ink 动作笔记。head 折叠、tail 追加；动作笔记记「做了什么」，事实卡留在账本。
 - **消息**：`interrupt` / `normal` / `low` 三级；step 边界注入需要 DSH seam。
-- **空闲自主**：用户离开或一段时间无消息时，Ink 从最久没碰的活跃开环里挑一条，投「要不要先跑一版草稿？」；**只提议，不自动派发**。自动派发与结果回报待实现。
-- **本轮已实现**：`ink-context` 新增 `kind: 'action'`；`engine.recordAction`；派发 / 完成 / 失败 / 折叠替换写动作笔记；流水出现 `action` 行，所见新增「Ink 动作」段。空闲提议：30 分钟无真人消息时，从最久没碰的活跃开环里挑一条，投「要不要先跑一版草稿？」；只提议，不自动派发。验证：233 项（232 通过 / 1 跳过 / 0 失败）。
+- **空闲自主**：默认不再自动投递；空闲时长与候选开环作为 L3 的 `[参考]` 信号交给 Mind，由它判断是否在话题间隙提起。旧开关 `proactiveIdle: true` 仍保留原来的收件箱提议行为（兼容，不是默认）。自动派发与结果回报待实现。
+- **本轮已实现**：`ink-context` 新增 `kind: 'action'`；`engine.recordAction`；派发 / 完成 / 失败 / 折叠替换写动作笔记；流水出现 `action` 行，所见新增「Ink 动作」段。空闲信号：达到 `proactiveIdleMs`（默认 30 分钟）后，L3 给 Mind 一行 `[参考] 已安静约 N 分钟；还悬着 L-x`；默认不投收件箱。显式 `proactiveIdle: true` 才保留旧提议。验证：290 项（289 通过 / 1 跳过）。
 - **未实现**：propose / confirm、Ink 自执行工具面、空闲自动派发、消息信封、L3 重排、任务板会籍、step seam。

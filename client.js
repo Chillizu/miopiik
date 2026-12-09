@@ -422,6 +422,9 @@ window.__ModuleLoader__.load({
 
     /** 状态词本地化：账本里存的是英文状态，对话里说人话。 */
     function inkStatusWord(status) {
+      // 折叠批准 ≠ 上下文已替换：界面必须把两者分开说。
+      if (status === 'approved') return t('fold.status.approved')
+      if (status === 'applied') return t('fold.status.applied')
       if (status === 'merged') return t('graph.merged')
       if (status === 'abandoned') return t('graph.abandoned')
       if (status === 'open') return t('graph.open')
@@ -1983,6 +1986,18 @@ window.__ModuleLoader__.load({
               l3Open ? t('ctx.l3Collapse') : t('ctx.l3Expand'),
             ),
             h('span', { style: styles.meta }, l3.generatedAt ? new Date(l3.generatedAt).toLocaleString() : ''),
+            h(
+              'span',
+              { style: styles.meta, 'data-miopiik-l3-source': l3.source ?? 'current' },
+              l3.source === 'host-landed'
+                ? t('ctx.l3SourceHost')
+                : l3.source === 'host-cleared'
+                  ? t('ctx.l3SourceCleared')
+                  : l3.source === 'provider-evaluated'
+                    ? t('ctx.l3SourceEvaluated')
+                    : t('ctx.l3SourceCurrent'),
+              l3.lagging ? ` ${t('ctx.l3Lagging')}` : '',
+            ),
             l3Open ? null : h('span', { style: { fontSize: 11.5, color: C.muted } }, t('ctx.l3Hint')),
           ),
           l3Open
@@ -3135,6 +3150,11 @@ window.__ModuleLoader__.load({
       'tab.stream': '流水',
       'tab.context': '所见',
       'ctx.l3': '后台所见（L3 原文）',
+      'ctx.l3SourceHost': '宿主已注入',
+      'ctx.l3SourceEvaluated': '最近求值（未证明已注入）',
+      'ctx.l3SourceCleared': '宿主已清空',
+      'ctx.l3SourceCurrent': '当前后台状态',
+      'ctx.l3Lagging': '· 滞后',
       'ctx.actions': 'Ink 动作',
       'ctx.actionsHint': '它做了什么；refs 可去流水溯源',
       'ctx.l3Expand': '展开原文',
@@ -3257,7 +3277,6 @@ window.__ModuleLoader__.load({
       'stream.kind.draft.add': '立草稿',
       'stream.kind.draft.settle': '草稿结算',
       'stream.kind.job.timeout': '任务超时',
-      'stream.kind.fact.revise': '修订结论',
 
       // §13.11 对话里的手笔：工具行与命令行的人话（名词 · 动词 · 对象）。
       'ink.noun.status': '后台总览',
@@ -3303,6 +3322,8 @@ window.__ModuleLoader__.load({
       'ink.row.preparing': '准备中…',
       'ink.row.running': '进行中…',
       'ink.row.approved': '行',
+      'fold.status.approved': '已批准 · 上下文未替换',
+      'fold.status.applied': '已应用（上下文已替换）',
       'ink.row.rejected': '不行',
       'ink.row.stale': '已失效',
       'ink.cmd.audit': '账本翻页',
@@ -3374,7 +3395,6 @@ window.__ModuleLoader__.load({
       'ink.field.previews': '预览',
       'ink.field.items': '条目',
       'ink.field.proposals': '提案',
-      'ink.field.drafts': '草稿',
       'ink.field.count': '条数',
       'ink.field.settled': '处理',
       'ink.field.zone': '区',
@@ -3447,6 +3467,11 @@ window.__ModuleLoader__.load({
       'tab.stream': 'Stream',
       'tab.context': 'Seen',
       'ctx.l3': 'What Mind sees (L3 verbatim)',
+      'ctx.l3SourceHost': 'landed by host',
+      'ctx.l3SourceEvaluated': 'last evaluated (not proven injected)',
+      'ctx.l3SourceCleared': 'cleared by host',
+      'ctx.l3SourceCurrent': 'current backend state',
+      'ctx.l3Lagging': '· lagging',
       'ctx.actions': 'Ink actions',
       'ctx.actionsHint': 'What it did; refs trace to the stream',
       'ctx.l3Expand': 'Expand text',
@@ -3471,8 +3496,8 @@ window.__ModuleLoader__.load({
       'ctx.empty': 'Nothing yet.',
       'ctx.offline': 'Backstage is not ready.',
       'rightbar.title': 'Ink',
-      'rightbar.inbox': '收件箱（未读）',
-      'rightbar.inboxEmpty': '没有待读的预览。',
+      'rightbar.inbox': 'Inbox (unread)',
+      'rightbar.inboxEmpty': 'No unread previews.',
       'rightbar.open': 'Open in sidebar',
       'presence.label': 'Backstage',
       'presence.title': 'Open the backstage panel',
@@ -3485,13 +3510,6 @@ window.__ModuleLoader__.load({
       'tab.drafts': 'Drafts',
       'tab.letter': 'Handoff record',
       'view.miopiik': 'MiOpIIk',
-      'tab.graph': '鱼骨',
-      'tab.list': '清单',
-      'tab.stream': '流水',
-      'rightbar.title': 'Ink',
-      'rightbar.inbox': '收件箱（未读）',
-      'rightbar.inboxEmpty': '没有待读的预览。',
-      'rightbar.open': '在右侧栏打开',
       'tab.audit': 'Audit',
       'graph.title': 'Fishbone graph',
       'graph.empty': 'No branches yet.',
@@ -3587,7 +3605,6 @@ window.__ModuleLoader__.load({
       'stream.kind.draft.add': 'draft added',
       'stream.kind.draft.settle': 'draft settled',
       'stream.kind.job.timeout': 'job timeout',
-      'stream.kind.fact.revise': 'fact revised',
 
       // §13.11 conversation-side handwritings: human labels for tool rows and command rows.
       'ink.noun.status': 'Backstage',
@@ -3633,6 +3650,8 @@ window.__ModuleLoader__.load({
       'ink.row.preparing': 'preparing…',
       'ink.row.running': 'running…',
       'ink.row.approved': 'approved',
+      'fold.status.approved': 'approved · context not replaced',
+      'fold.status.applied': 'applied (context replaced)',
       'ink.row.rejected': 'rejected',
       'ink.row.stale': 'stale',
       'ink.cmd.audit': 'Ledger page',
@@ -3704,7 +3723,6 @@ window.__ModuleLoader__.load({
       'ink.field.previews': 'Previews',
       'ink.field.items': 'Items',
       'ink.field.proposals': 'Proposals',
-      'ink.field.drafts': 'Drafts',
       'ink.field.count': 'Count',
       'ink.field.settled': 'Settled',
       'ink.field.zone': 'Zone',

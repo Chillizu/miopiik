@@ -33,7 +33,7 @@ test('影子折叠：只建议，不替换任何东西', async () => {
     assert.match(proposal.archive, /用户：我们先把折叠做成两阶段/)
     assert.match(proposal.archive, /我：好，先出提案/)
     assert.equal(ctx.engine.pendingFold().id, proposal.id)
-    assert.match(ctx.engine.l3Text(), /有一条折叠提案等你验收/)
+    assert.match(ctx.engine.l3Text(), /折叠提案 A-1/)
   } finally {
     await ctx.cleanup()
   }
@@ -58,7 +58,7 @@ test('验收判据只有一条：折叠后每条活跃开环都还接得上', as
   }
 })
 
-test('Mind 可以自己改写档案，通过后才替换并留下 appliedSeq', async () => {
+test('Mind 可以自己改写档案；批准只记 approved，宿主未接入前不假装替换', async () => {
   const ctx = await fixture()
   try {
     ctx.engine.observe({
@@ -71,7 +71,11 @@ test('Mind 可以自己改写档案，通过后才替换并留下 appliedSeq', a
 
     const rewritten = `用户想先做折叠；设置页（${loop.id}）仍悬着，回头接着做。`
     const result = await ctx.engine.settleFold(proposal.id, { approve: true, archive: rewritten })
-    assert.equal(result.proposal.status, 'applied')
+    assert.equal(result.settled, 'approved')
+    assert.equal(result.contextReplaced, false)
+    assert.equal(result.reason, 'no-replacer')
+    assert.equal(result.proposal.status, 'approved')
+    assert.equal(result.proposal.appliedSeq, null)
     assert.equal(result.proposal.archive, rewritten)
     assert.equal(result.proposal.settledBy, 'mind')
     assert.equal(ctx.engine.pendingFold(), null)
@@ -157,8 +161,11 @@ test('替换通过注入的 replacer 执行；拒绝或失败都如实记账，�
       approve: true,
       replace: async () => ({ applied: false, reason: 'command:busy' }),
     })
+    assert.equal(refused.settled, 'approved')
     assert.equal(refused.contextReplaced, false)
     assert.equal(refused.reason, 'command:busy')
+    assert.equal(refused.proposal.status, 'approved')
+    assert.equal(refused.proposal.appliedSeq, null)
 
     const third = await ctx.engine.proposeFold()
     const threw = await ctx.engine.settleFold(third.id, {
@@ -167,8 +174,10 @@ test('替换通过注入的 replacer 执行；拒绝或失败都如实记账，�
         throw new Error('boom')
       },
     })
+    assert.equal(threw.settled, 'approved')
     assert.equal(threw.contextReplaced, false)
     assert.match(threw.reason, /threw:boom/)
+    assert.equal(threw.proposal.status, 'approved')
   } finally {
     await ctx.cleanup()
   }
