@@ -79,12 +79,12 @@ export function ageLoops(loops, { today, epoch }) {
 export function overflowToDormant(loops, cap = ACTIVE_LOOP_CAP) {
   const active = loops.filter((loop) => loop.status === 'active')
   if (active.length <= cap) return []
-  const ordered = [...active].sort((a, b) => {
+  active.sort((a, b) => {
     if (b.lastTouchedAt !== a.lastTouchedAt) return b.lastTouchedAt - a.lastTouchedAt
     return b.createdAt - a.createdAt
   })
   // 溢出集合内部也按「最该先折的在前」排列：最近没命中的排最前。
-  return ordered
+  return active
     .slice(cap)
     .reverse()
     .map((loop) => loop.id)
