@@ -7,15 +7,17 @@
  *  - M 只表达意图，不碰任务板。
  *
  * 任务板是 DSH 的 agentTeams 共享 board（智能体团队可见）。没有会籍（非 Lead）时静默跳过，
- * 任务板是可见性通道，不是依赖。
+ * 任务板是可见性通道，不是依赖。0.2.x 用 tryMembership 判会籍、0.3.x 改用 isEnabled，
+ * 差异收在 host/compat.js。
  */
+
+import { teamBoardEnabled } from './compat.js'
 
 /** 开卡：Ink 把一份契约写成一张卡。 */
 export async function openCard(ctx, agent, { jobId, contract }) {
   try {
     const teams = ctx.get('agentTeams')
-    if (teams === undefined || typeof teams.tryMembership !== 'function') return null
-    if (teams.tryMembership(agent) === undefined) return null
+    if (!teamBoardEnabled(teams, agent)) return null
     const description = [
       contract.goal,
       contract.deliverables ? `交付：${contract.deliverables}` : null,
@@ -52,6 +54,7 @@ export async function settleCard(ctx, agent, card, note) {
   if (card === null || card === undefined) return
   try {
     const teams = ctx.get('agentTeams')
+    if (!teamBoardEnabled(teams, agent)) return
     const ready = teams.getTask(agent, card.id)
     if (ready.status === 'completed') return
     // 开卡时已认领；老卡片可能还是 pending，这里兜底补认领。

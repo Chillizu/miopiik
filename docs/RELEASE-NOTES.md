@@ -2,6 +2,19 @@
 
 本仓库发布单包 `miopiik-dsh`（DSH Web 的 host 侧插件，含 Mind / Ink / Operator 三层）。界面渲染由独立的 `miopiik-iui` 包提供；本包不依赖 `miopiik-iui`，也不内置 IUI 渲染器。
 
+## miopiik-dsh 0.2.1 — stable
+
+**状态**：stable（可独立打包与安装）。本版为 DSH 新版兼容更新，功能与界面不变。
+
+- **兼容 DSH 0.3.0-rc.1**：宿主在 0.3.x 调整了子智能体与团队服务面，插件补上能力探测兼容层（`host/compat.js`），同一份产物在 0.2.x / 0.3.x 都能装：
+  - 顶层会话判断：0.2.x 用 `agents.roots()`，0.3.x 改用 Session 的 `delegationDepth`（子 agent 仍拿不到 Ink 工具面）；
+  - 派发：0.3.x 的 `SubagentRuntime` 没有 `list()` 且 `startActivation` 改为扁平字段，兼容层改用 `getProvider()` 探测并组装两代入参；
+  - 子智能体模型白名单：0.3.x 的 `subagentModelSelection` 用 `allowedRoutes()` 取代 `current()`，关闭语义与报错保持一致；
+  - 任务板会籍：0.3.x 的 `agentTeams` 用 `isEnabled()` 取代 `tryMembership()`，无会籍时仍静默跳过。
+- **客户端无需改动**：Web 客户端半边在 DSH 0.3.0-rc.1 上实测装载（会话视图页签、鱼骨/所见/流水、右栏 Ink 页签、插件页配置都正常，控制台零报错）；0.3.x 的 React、UI primitives 改为插件包提供，本插件的 module 依赖照常解析。
+- **验证**：`npm test` 全部通过（306 项，305 通过、1 项既有跳过）；`npm run check`；`npm run build:check`；`npm run icon:check`；另在 DSH 0.3.0-rc.1 的 headless 与 web profile 上实机装载（工具面、章程、账本、视图均正常）。
+- **兼容性**：DSH 0.2.2-rc.1（运行验证）与 0.3.0-rc.1（适配基线，实测）；Node >= 23.6（DSH 0.3.x 随宿主要求 Node >= 24.22.3）；仅 DSH Web（web profile）；不依赖 `miopiik-iui`。
+
 ## miopiik-dsh 0.2.0
 
 - 鱼骨按对话轮次聚合，呈现 Mind 事件、分支走向和合流。

@@ -43,17 +43,17 @@ test('版本策略：0.1.x 稳定版，可发布且不依赖 IUI', () => {
   }
 })
 
-test('发布文档：RELEASE-NOTES 与 SUPPORT-MATRIX 写明当前版本 / DSH 0.2.1-rc.5 / 无宿主补丁依赖', () => {
+test('发布文档：RELEASE-NOTES 与 SUPPORT-MATRIX 写明当前版本 / DSH 0.3.0-rc.1 / 无宿主补丁依赖', () => {
   const notes = read('docs/RELEASE-NOTES.md')
   assert.match(notes, new RegExp(`miopiik-dsh ${manifest.version.replaceAll('.', '\\.')}`, 'u'), `RELEASE-NOTES 需写明 miopiik-dsh ${manifest.version}`)
-  assert.match(notes, /DSH 0\.2\.1-rc\.5/u, 'RELEASE-NOTES 需写明 DSH 测试基线')
+  assert.match(notes, /0\.3\.0-rc\.1/u, 'RELEASE-NOTES 需写明 DSH 测试基线')
   assert.match(notes, /不依赖\s*`?miopiik-iui`?/u, 'RELEASE-NOTES 需写明不依赖 IUI')
   assert.doesNotMatch(notes, /##\s*miopiik-iui /u, '本仓库 release notes 不应包含 IUI 版本段落')
 
   const matrix = read('docs/SUPPORT-MATRIX.md')
   assert.ok(matrix.includes('miopiik-dsh'), 'SUPPORT-MATRIX 需覆盖 Agent 包')
   assert.ok(matrix.includes(manifest.version), `SUPPORT-MATRIX 需写明当前版本 ${manifest.version}`)
-  assert.match(matrix, /0\.2\.1-rc\.5/u, 'SUPPORT-MATRIX 需写明 DSH 测试基线')
+  assert.match(matrix, /0\.3\.0-rc\.1/u, 'SUPPORT-MATRIX 需写明 DSH 测试基线')
   assert.match(matrix, /无宿主补丁依赖|宿主补丁依赖[^\n]*无/u, 'SUPPORT-MATRIX 需写明无宿主补丁依赖')
   assert.doesNotMatch(matrix, /\|\s*miopiik-iui\s*\(/u, 'SUPPORT-MATRIX 应为 Agent 单列版，不含 IUI 列')
 })

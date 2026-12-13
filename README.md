@@ -2,13 +2,13 @@
 
 <img src="icon.svg" width="96" alt="MiOpIIk icon">
 
-**Version 0.2.0** (stable) | English | [简体中文](README.zh-CN.md)
+**Version 0.2.1** (stable) | English | [简体中文](README.zh-CN.md)
 
 `MiOpIIk` = `Mi`(nd) + `Op`(erator) + `IIk`(ink).
 
 `miopiik-dsh` is a host-side plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH). It structures a DSH Web conversation around three layers: one foreground role (`Mind`), one middle ledger (`Ink`), and one background execution layer (`Operator`). It adds a prompt charter, a scoped tool surface, append-only JSONL ledgers, background dispatch, and session projections.
 
-**0.2.0** rebuilds the Fishbone, Seen, and Stream views so you can trace branches, inspect the context sent to Mind, and browse the session ledger. Install from [npm](https://www.npmjs.com/package/miopiik-dsh/v/0.2.0), [GitHub Releases](https://github.com/Chillizu/miopiik/releases/tag/miopiik-agent-v0.2.0), or [DSH Discover](#from-dsh-discover).
+**0.2.1** adapts the plugin to DSH `0.3.0-rc.1` — while keeping `0.2.2-rc.1` working — through a capability-probing compatibility layer; features and UI are unchanged. `0.2.0` rebuilt the Fishbone, Seen, and Stream views so you can trace branches, inspect the context sent to Mind, and browse the session ledger. Install from [npm](https://www.npmjs.com/package/miopiik-dsh/v/0.2.1), [GitHub Releases](https://github.com/Chillizu/miopiik/releases/tag/miopiik-agent-v0.2.1), or [DSH Discover](#from-dsh-discover).
 
 ## What MiOpIIk is
 
@@ -33,7 +33,7 @@ The two plugins are independent packages. Each can be installed alone; neither r
 | | MiOpIIk Agent (`miopiik-dsh`) | MiOpIIk IUI (`miopiik-iui`) |
 |---|---|---|
 | Role | Host-side agent: Mind / Ink / Operator | Pure presentation layer |
-| Current version | 0.2.0 (stable) | [Latest stable release](https://github.com/Chillizu/miopiik-iui/releases/latest) |
+| Current version | 0.2.1 (stable) | [Latest stable release](https://github.com/Chillizu/miopiik-iui/releases/latest) |
 | Repository | https://github.com/Chillizu/miopiik | https://github.com/Chillizu/miopiik-iui |
 | Depends on the other plugin | No | No |
 | Can be installed alone | Yes | Yes |
@@ -223,8 +223,8 @@ At the end of the day Mind saves a handoff briefing:
 | Item | Requirement |
 |---|---|
 | Host | DSH Web (`web` profile); host-side plugin |
-| DSH baseline | 0.2.1-rc.5 (verified test and release baseline) |
-| Node | >= 23.6 (`package.json` `engines`) |
+| DSH baseline | 0.3.0-rc.1 (adaptation baseline, tested); 0.2.2-rc.1 (verified runtime, kept compatible) |
+| Node | >= 23.6 (`package.json` `engines`; DSH 0.3.x itself needs Node >= 24.22.3) |
 | Runtime dependencies | None (zero third-party runtime dependencies) |
 | Browser side | `client.js` (`platform: "web"`): conversation view, right sidebar, and plugin page (`plugins.bundle.config`, carrying the MiOpIIk overview and live-editable Host settings via the DSH settings service) |
 | Other platforms | Untested; requires DSH Web services (`tools`, `systemPrompt`, `sessionProjections`, `subagents`, `userQuestions`, `compaction`) |
@@ -236,23 +236,23 @@ See [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the full compatibility 
 ### From npm (recommended)
 
 ```sh
-dsh plugin --profile <profile> add miopiik-dsh@0.2.0
+dsh plugin --profile <profile> add miopiik-dsh@0.2.1
 ```
 
 Restart the DSH process serving that profile to load the plugin.
 
 ### From a GitHub Release
 
-1. Download `miopiik-dsh-0.2.0.tgz` and `SHA256SUMS.txt`. [GitHub Release](https://github.com/Chillizu/miopiik/releases/tag/miopiik-agent-v0.2.0)
+1. Download `miopiik-dsh-0.2.1.tgz` and `SHA256SUMS.txt`. [GitHub Release](https://github.com/Chillizu/miopiik/releases/tag/miopiik-agent-v0.2.1)
 2. Verify the checksum: `sha256sum -c SHA256SUMS.txt`.
-3. Install into the target profile: `dsh plugin --profile <profile> add ./miopiik-dsh-0.2.0.tgz`.
+3. Install into the target profile: `dsh plugin --profile <profile> add ./miopiik-dsh-0.2.1.tgz`.
 4. Restart the DSH process serving that profile so the host plugin loads.
 
 ### From DSH Discover
 
 1. In DSH Web, open **Plugins → Experimental plugins** and enable **Custom plugin indexes**.
 2. Under **Discover → Add index source**, paste the [MiOpIIk index URL](https://raw.githubusercontent.com/Chillizu/miopiik-iui/main/dsh-index.json).
-3. Select **MiOpIIk Agent** version `0.2.0` from npm.
+3. Select **MiOpIIk Agent** version `0.2.1` from npm.
 4. Confirm installation and restart the DSH process for the target profile.
 
 ### From a local checkout
@@ -262,9 +262,9 @@ The repository root is the package root (`package.json` and `index.js` are at th
 ```sh
 git clone https://github.com/Chillizu/miopiik.git
 cd miopiik
-git checkout miopiik-agent-v0.2.0
+git checkout miopiik-agent-v0.2.1
 npm pack
-dsh plugin --profile <profile> add ./miopiik-dsh-0.2.0.tgz
+dsh plugin --profile <profile> add ./miopiik-dsh-0.2.1.tgz
 ```
 
 `npm pack` produces a local tarball only.
@@ -405,7 +405,7 @@ Session ledgers stay in place without migration. Legacy widget snapshots in `wid
 
 ## Limitations
 
-- **DSH Web only.** Tested against the `web` profile on DSH `0.2.1-rc.5` and Node `>= 23.6`. Other profiles and DSH versions are unverified.
+- **DSH Web only.** Tested against the `web` profile on DSH `0.2.2-rc.1` (runtime) and `0.3.0-rc.1` (adaptation baseline, headless and web), with Node `>= 23.6`. Other profiles and DSH versions are unverified.
 - **Unofficial plugin.** Maintained independently of the DeepSeek Harness upstream project and subject to host service changes.
 - **Extra model calls and background agents.** Enabling `conversationCompile` adds an LLM call after qualifying turns, and each `ink_dispatch` starts a background subagent. No load or cost benchmarks are bundled.
 - **Unredacted plain-text ledgers.** Dialogue text is stored as written without secret detection or redaction.

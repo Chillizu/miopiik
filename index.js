@@ -22,6 +22,7 @@ import { registerBackstageCommand } from './host/commands.js'
 import { DEFAULTS } from './host/config-defaults.js'
 import { registerTools } from './host/tools.js'
 import { dispatchDueInspections, dispatchDueTrials } from './host/trials.js'
+import { isRootAgent } from './host/compat.js'
 
 // cordis 读模块的 Config 导出做配置校验（runtime.Config）；DSH settings 服务
 // 由此自动识别 4 个 volatile 字段，改 cordis.patch.yml 后免重启热生效。
@@ -70,13 +71,13 @@ export function apply(ctx, config) {
   }
 
   const isRootSession = (agent) => {
+    let agents
     try {
-      const roots = ctx.get('agents')?.roots?.() ?? []
-      if (roots.length === 0) return true
-      return roots.some((root) => String(root?.session?.id) === String(agent.session.id))
+      agents = ctx.get('agents')
     } catch {
-      return true
+      // 服务未就绪时按顶层会话处理（与旧行为一致）。
     }
+    return isRootAgent({ agents, agent })
   }
 
   const initializing = new Map()

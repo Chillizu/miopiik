@@ -13,6 +13,7 @@ import { renderContractPrompt, renderDraftPrompt, validateContract, validateDraf
 import { DEFAULTS, readConfig } from './config-defaults.js'
 import { compileResult, fallbackPreview } from './compile.js'
 import { openCard, settleCard } from './taskboard.js'
+import { activationSpec, readSubagentModelSelection, subagentProviderName } from './compat.js'
 
 /**
  * 同一 Engine 的 job/loop 建账锁：只覆盖「算编号 + addLoop + addJob」，
@@ -111,13 +112,16 @@ export function assertAllowedOperatorModel({ agentOptions, agent, ctx, services 
       }
     })()
 
-  if (selectionService === undefined || typeof selectionService?.current !== 'function') {
+  if (selectionService === undefined) {
     return
   }
 
-  const current = selectionService.current()
-  const enabled = current?.enabled === true
-  const allowedModels = Array.isArray(current?.allowedModels) ? current.allowedModels : []
+  // 0.2.x 的 current() 与 0.3.x 的 allowedRoutes() 都收进兼容层；两者的「关闭」含义一致。
+  const selection = readSubagentModelSelection(selectionService)
+  if (selection === null) return
+
+  const enabled = selection.enabled === true
+  const allowedModels = Array.isArray(selection.allowedModels) ? selection.allowedModels : []
 
   if (!enabled) {
     throw new Error(
@@ -159,13 +163,8 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
   const providerName = () => {
     const service = subagents()
     if (service === undefined) return undefined
-    if (typeof config?.subagentProvider === 'string') return config.subagentProvider
-    try {
-      const names = service.list()
-      return names.includes('subagent') ? 'subagent' : names[0]
-    } catch {
-      return undefined
-    }
+    // 0.2.x 走 list() 枚举，0.3.x 走 getProvider() 探测；兼容层内部处理。
+    return subagentProviderName(service, config?.subagentProvider)
   }
 
   // facts：派发合约依赖的事实卡 id（ink_dispatch.facts，已由调用方校验存在）。
@@ -299,11 +298,11 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     const controller = new AbortController()
     let activation
     try {
-      activation = await service.startActivation({
-        provider,
-        label: `O-${jobId} ${input.goal.slice(0, 24)}`,
-        ...(reservedChildId === null ? {} : { childId: reservedChildId }),
-        request: {
+      activation = await service.startActivation(
+        activationSpec(service, {
+          provider,
+          label: `O-${jobId} ${input.goal.slice(0, 24)}`,
+          childId: reservedChildId === null ? undefined : reservedChildId,
           parent: agent,
           ...(agentOptions !== null ? { agentOptions } : {}),
           prompt: [{
@@ -313,10 +312,10 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
                 ? `\n\n## 宿主只读核验（以此为准）\n唯一授权材料：${materialPath}\n只能使用 read 工具读取该文件；其它工具、浏览器、网络、写入和提交全部不可用。验收只要求返回观察与出处，不要复述对话里已有的答案。`
                 : ''),
           }],
-        },
-        signal: controller.signal,
-        delivery: 'caller',
-      })
+          signal: controller.signal,
+          delivery: 'caller',
+        }),
+      )
     } catch (error) {
       if (typeof removeAgentHook === 'function') removeAgentHook()
       await engine.updateJob(jobId, { state: 'failed', endedAt: Date.now(), stopReason: 'start-failed' })
