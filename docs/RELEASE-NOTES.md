@@ -1,5 +1,14 @@
 # MiOpIIk Agent 发布说明
 
+## miopiik-dsh 0.4.2
+
+让 Ink 的判断真正到达 Mind，同时修掉「试做门被永久锁死」的结构问题。仍然遵守同一条边界：**Ink 只提示与整理，不替 Mind 做决定；执行仍要有用户明确同意。**
+
+- **「看似已解」进 L3**：`suggestedClose` 不再只躺在 sections 里。L3 增加一行 `[简报] 看似已解：L-x「…」…；确认后 ink_loops close 或 drop`（最多两条），章程承诺过的提示终于可达；闭合权仍在 Mind。
+- **试做门不再被 Mind 的派发时序锁死**：`dueTrialIntents` 从「该分支上没有任何 job」改为「没有在跑的 job」，并给每份批准记 `trialDispatched`（按用户原话 `U-n` 去重）；已完成的 job 不再永久关闭 Ink 的试做通道，同一份批准也不会每轮重复派。
+- **仍是窄门**：必须 `intent.agreed=true`、批准来自最新一条用户原话、`verdict=try` 且引用该原话、六要素契约齐全；没有新增「Ink 自主额度」。
+- **测试**：新增 `test/ink-delivery.test.js`（L3 必达、锁死修复、幂等、授权不跨消息、派发标记）；`npm test` 349 项，348 通过、1 跳过。
+
 ## miopiik-dsh 0.4.1
 
 把 Mind 章程从「逐条规则」改成「方法论」，并按取证结果瘦身。

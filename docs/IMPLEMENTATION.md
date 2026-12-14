@@ -20,7 +20,7 @@
 
 ## 数据与上下文
 
-`<workspace>/.dsh/miopiik/sessions/<sessionId>/` 以 JSONL 记录观测、事实、开环、决定、收件箱、任务、分支、折叠与简报。收件箱条目的回答（`retry/skip/wait`）以 append-only 的 `answer` 记录落账，`answered` 自动退出待读；任务的 `writeScopes` 只在声明时落账。长详情在 `details/<hash>.txt`，工作区共享事实在 `shared/facts.jsonl`，其中 `shared/` 位于账本根目录。文件名和重放逻辑在 [host/store.js](../host/store.js)。
+`<workspace>/.dsh/miopiik/sessions/<sessionId>/` 以 JSONL 记录观测、事实、开环、决定、收件箱、任务、分支、折叠与简报。收件箱条目的回答（`retry/skip/wait`）以 append-only 的 `answer` 记录落账，`answered` 自动退出待读；任务的 `writeScopes` 只在声明时落账；分支的 `trial-dispatched` 记录每份用户批准只派一次试做。长详情在 `details/<hash>.txt`，工作区共享事实在 `shared/facts.jsonl`，其中 `shared/` 位于账本根目录。文件名和重放逻辑在 [host/store.js](../host/store.js)。
 
 L3 由历史、需你决定、在途作业、简报四个区块组成。作业行最多两行、有独立 180 字预算，显示已跑时长、最后动静和能否取消；只有运行超过一分钟、卡住或超时的作业才会出现。回合结束后可预装配，下一轮优先使用预装配结果。所见用宿主实际落地的上下文作为依据。若只有 provider 求值，界面会注明来源。宿主清空上下文快照时显示空。
 

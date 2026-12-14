@@ -4,7 +4,7 @@
 > 证据文件：`docs/analysis/diya-ledger-findings.md`、`docs/analysis/control-surface-feasibility.md`、`docs/analysis/visible-layer-and-charter.md`（均为只读分析，快照时刻 2026-12-14 15:28 CST）。
 > 结论先行：**这不是要换架构，而是补一条腿——MiOpIIk 现在只做了「结果回到对话」，没做「在途可观测、可止血、可收敛」。**
 >
-> **落地状态（2026-12-14）**：P0 已实现在 `0.3.3`——`ink_jobs`（list/tail/cancel）、`status.jobs`、L3 `[作业]` 行、超时软/硬两级、晚到结果收尾、跨天简报修复、章程规则。P1a 已实现在 `0.4.0`——`ink_jobs steer`、`ink_inbox answer`（幂等/重放）、`writeScopes` 派发前冲突拒绝、`ink_dispatch.inbox` 追溯。`0.4.1` 把章程从 2,317 字瘦到 831 字、改成方法论三问并加预算守卫。`npm test` 344 项 343 通过 1 跳过。剩余 P1b：pause/resume、loops 抖动、事实卡 workspace/validUntil、收件箱读回执、「看似已解」进 L3。
+> **落地状态（2026-12-14）**：P0 已实现在 `0.3.3`——`ink_jobs`（list/tail/cancel）、`status.jobs`、L3 `[作业]` 行、超时软/硬两级、晚到结果收尾、跨天简报修复、章程规则。P1a 已实现在 `0.4.0`——`ink_jobs steer`、`ink_inbox answer`（幂等/重放）、`writeScopes` 派发前冲突拒绝、`ink_dispatch.inbox` 追溯。`0.4.1` 把章程从 2,317 字瘦到 831 字、改成方法论三问并加预算守卫。`0.4.2` 让 `suggestedClose` 进 L3、试做门不再被已完成 job 永久锁死（按批准去重）。`npm test` 349 项 348 通过 1 跳过。剩余 P1b：pause/resume、loops 抖动、事实卡 workspace/validUntil、收件箱读回执、编译按事件触发。
 
 ---
 

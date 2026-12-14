@@ -2,7 +2,7 @@
 
 <img src="icon.svg" width="96" alt="MiOpIIk Agent 图标">
 
-**Version 0.4.1**（正式版） · 简体中文 · [English](README.md)
+**Version 0.4.2**（正式版） · 简体中文 · [English](README.md)
 
 MiOpIIk Agent（`miopiik-dsh`）为 DeepSeek Harness（DSH）Web 提供后台任务和对话记忆。你可以继续讨论界面设计，同时让 Operator 在后台核查项目文件。结果会在谈到相关问题时带回同一段对话。
 
@@ -17,10 +17,10 @@ MiOpIIk Agent（`miopiik-dsh`）为 DeepSeek Harness（DSH）Web 提供后台任
 使用 Node.js 23.6 及以上版本及 DSH Web profile。已验证的 DSH 版本为 `0.3.0-rc.1`（最新发布版，已适配并实机装载）与 `0.2.2-rc.1`（运行回归）。
 
 ```sh
-dsh plugin --profile <profile> add miopiik-dsh@0.4.1
+dsh plugin --profile <profile> add miopiik-dsh@0.4.2
 ```
 
-也可以从 [GitHub 发布](https://github.com/Chillizu/miopiik/releases/tag/miopiik-agent-v0.4.1)下载 `miopiik-dsh-0.4.1.tgz` 和 `SHA256SUMS.txt`，运行 `sha256sum -c SHA256SUMS.txt`，再把包路径交给 `dsh plugin --profile <profile> add`。通过 DSH Discover 安装时，先启用自定义插件索引，再添加 [MiOpIIk 索引](https://raw.githubusercontent.com/Chillizu/miopiik-iui/main/dsh-index.json)。
+也可以从 [GitHub 发布](https://github.com/Chillizu/miopiik/releases/tag/miopiik-agent-v0.4.2)下载 `miopiik-dsh-0.4.2.tgz` 和 `SHA256SUMS.txt`，运行 `sha256sum -c SHA256SUMS.txt`，再把包路径交给 `dsh plugin --profile <profile> add`。通过 DSH Discover 安装时，先启用自定义插件索引，再添加 [MiOpIIk 索引](https://raw.githubusercontent.com/Chillizu/miopiik-iui/main/dsh-index.json)。
 
 安装、升级或运行 `dsh plugin --profile <profile> remove miopiik-dsh` 卸载后，重启目标 DSH 进程。回滚时在同一 profile 安装历史版本。
 

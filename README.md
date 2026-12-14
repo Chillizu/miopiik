@@ -2,7 +2,7 @@
 
 <img src="icon.svg" width="96" alt="MiOpIIk Agent icon">
 
-**Version 0.4.1** (stable) · English · [简体中文](README.zh-CN.md)
+**Version 0.4.2** (stable) · English · [简体中文](README.zh-CN.md)
 
 MiOpIIk Agent (`miopiik-dsh`) brings background tasks and conversation memory to DeepSeek Harness (DSH) Web. Keep discussing an interface while an Operator checks existing project files in the background. The result comes back to the same conversation when it is relevant.
 
@@ -17,10 +17,10 @@ The **MiOpIIk** conversation page shows Fishbone branches, the context in Seen, 
 Use Node.js 23.6 or later and a DSH Web profile. The tested DSH versions are `0.3.0-rc.1` (latest release, adaptation + live load test) and `0.2.2-rc.1` (runtime regression).
 
 ```sh
-dsh plugin --profile <profile> add miopiik-dsh@0.4.1
+dsh plugin --profile <profile> add miopiik-dsh@0.4.2
 ```
 
-Alternatively, download `miopiik-dsh-0.4.1.tgz` and `SHA256SUMS.txt` from the [GitHub release](https://github.com/Chillizu/miopiik/releases/tag/miopiik-agent-v0.4.1), run `sha256sum -c SHA256SUMS.txt`, and pass the tarball path to `dsh plugin --profile <profile> add`. In DSH Discover, enable custom plugin indexes and add the [MiOpIIk index](https://raw.githubusercontent.com/Chillizu/miopiik-iui/main/dsh-index.json).
+Alternatively, download `miopiik-dsh-0.4.2.tgz` and `SHA256SUMS.txt` from the [GitHub release](https://github.com/Chillizu/miopiik/releases/tag/miopiik-agent-v0.4.2), run `sha256sum -c SHA256SUMS.txt`, and pass the tarball path to `dsh plugin --profile <profile> add`. In DSH Discover, enable custom plugin indexes and add the [MiOpIIk index](https://raw.githubusercontent.com/Chillizu/miopiik-iui/main/dsh-index.json).
 
 Restart the DSH process serving the target profile after installing, upgrading, or running `dsh plugin --profile <profile> remove miopiik-dsh`. To roll back, install an earlier package version in the same profile.
 

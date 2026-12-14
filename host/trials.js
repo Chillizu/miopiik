@@ -17,6 +17,10 @@ async function dispatchDue({ agent, engine, operator }, readOnly) {
         facts: Array.isArray(branch.context?.facts) ? branch.context.facts : [],
         ...options,
       })
+      if (!readOnly && typeof engine.markTrialDispatched === 'function') {
+        const evidence = typeof engine.latestUserSeq === 'function' ? `U-${engine.latestUserSeq()}` : null
+        await engine.markTrialDispatched(branch.id, { evidence, jobId: out.jobId })
+      }
       started.push({ branchId: branch.id, ...out })
     } catch (error) {
       await engine

@@ -243,6 +243,13 @@ export function applyRecord(state, log, record) {
       } else if (record.op === 'attach-job') {
         if (!branch.jobs.includes(record.jobId)) branch.jobs.push(record.jobId)
         branch.updatedAt = record.at
+      } else if (record.op === 'trial-dispatched') {
+        branch.trialDispatched = {
+          evidence: record.evidence ?? null,
+          jobId: record.jobId ?? null,
+          at: record.at ?? null,
+        }
+        branch.updatedAt = record.at
       } else if (record.op === 'merge' || record.op === 'abandon') {
         branch.status = record.op === 'merge' ? 'merged' : 'abandoned'
         branch.settledAt = record.at

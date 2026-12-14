@@ -2511,6 +2511,7 @@ export class Engine {
     const latestUser = [...this.state.observations].reverse().find((entry) => entry.kind === 'user')
     // 宿主复核：最新用户原话本身必须像明确的试做同意；旧批准/否定表达都无效。
     if (!this.isTrialConsent(latestUser?.text)) return []
+    const activeStates = new Set(['running', 'stalled', 'timeout', 'paused'])
     return this.listBranches().filter((branch) => {
       const intent = branch.intent
       if (intent === null || typeof intent !== 'object' || intent.agreed !== true) return false
@@ -2523,8 +2524,27 @@ export class Engine {
       if (!Array.isArray(verdict.refs) || !verdict.refs.includes(evidence)) return false
       const contract = verdict.contract ?? intent.contract
       if (validateContract(contract).ok !== true) return false
-      return !jobs.some((job) => job.branchId === branch.id)
+      // 同一份批准只派一次；轮次用证据（U-n）去重，重放后可保持幂等。
+      const dispatched = branch.trialDispatched
+      if (dispatched !== null && dispatched !== undefined && dispatched.evidence === evidence) return false
+      // 只挡在跑的作业，不挡已完成的历史 job：Mind 先派过一轮后，Ink 的试做仍能在下一轮被批准。
+      return !jobs.some((job) => job.branchId === branch.id && activeStates.has(job.state))
     })
+  }
+
+  /** 记一笔「这份批准已经派过试做」，让 dueTrialIntents 不会每轮重复派发。 */
+  async markTrialDispatched(branchId, { evidence = null, jobId = null } = {}) {
+    if (!this.state.branches.has(branchId)) return null
+    await this.enqueue(() =>
+      appendRecord(this.store, 'branches', {
+        op: 'trial-dispatched',
+        branchId,
+        evidence: evidence ?? null,
+        jobId: jobId ?? null,
+        at: this.now(),
+      }),
+    )
+    return this.state.branches.get(branchId)
   }
 
   /** 读一条分支的切片（Mind 需要「进分支里看」时用）。 */
@@ -3062,6 +3082,14 @@ export class Engine {
 
     // 在途作业：独立 180 字预算，不被后面的简报预算挤掉；最多两行。
     for (const line of this.l3JobLines()) lines.push(line)
+
+    // Ink 的「看似已解」提示：必须真的进 L3 文本，否则 Ink 的判断永远送不到 Mind。
+    const suggested = activeLoops(this.listLoops()).filter((loop) => loop.suggestedClose === true)
+    if (suggested.length > 0) {
+      const shown = suggested.slice(0, 2)
+      const suffix = suggested.length > shown.length ? ` 等 ${suggested.length} 条` : ''
+      lines.push(`[简报] 看似已解：${shown.map((loop) => `${loop.id}「${this.shortLabel(loop.text, 16)}」`).join('、')}${suffix}；确认后 ink_loops close 或 drop`)
+    }
 
     // 先看可接回对话的结果，再看动作与分支状态。Mind 可以决定何时打开或缓读。
     let briefChars = 0
