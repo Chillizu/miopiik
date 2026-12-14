@@ -14,7 +14,7 @@ import { realpathSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { resolve as resolvePath, sep } from 'node:path'
 
-import { DORMANT_AFTER_DAYS, FOLDED_AFTER_DAYS, LOOP_TYPES, activeLoops, ageLoops, asQuestion, dayOf, makeLoop, overflowToDormant } from './loops.js'
+import { DORMANT_AFTER_DAYS, FOLDED_AFTER_DAYS, LOOP_TYPES, activeLoops, ageLoops, asQuestion, dayOf, makeLoop, normalizeTimeZone, overflowToDormant } from './loops.js'
 import { makeItem, selectView } from './inbox.js'
 import { makeNote, validateNote } from './notes.js'
 import { activeFacts, makeFact, validateFact } from './facts.js'
@@ -55,7 +55,7 @@ export function textOf(content) {
     .trim()
 }
 
-/** 天序号 → 可读日期（MM-DD）。dayOf 是 UTC epoch-day，这里用同一口径换算。 */
+/** 日历日序号 → 可读日期（MM-DD）。dayOf 返回的本来就是日历日序号，按 UTC 换算不会偏移。 */
 export function dayLabel(day) {
   if (!Number.isFinite(day)) return '未知日期'
   return new Date(day * 24 * 60 * 60 * 1000).toISOString().slice(5, 10)
@@ -80,6 +80,11 @@ export class Engine {
     this.now = now
     this.queue = Promise.resolve()
     this.turn = 0
+    // 浏览器时区由 user/message 的 source.clientTimeZone 带来；旧账本没有就退回 UTC 口径。
+    const lastZoned = [...store.state.observations]
+      .reverse()
+      .find((entry) => normalizeTimeZone(entry?.timeZone) !== null)
+    this.timeZone = normalizeTimeZone(lastZoned?.timeZone)
     const last = store.state.observations[store.state.observations.length - 1]
     this.lastTurnDay = last !== undefined && Number.isFinite(last.day) ? last.day : null
     // 跨午夜：lastTurnDay 只记录「上一次收尾检查」；观察先到新的一天时单独记一笔待折日。
@@ -109,6 +114,11 @@ export class Engine {
 
   get state() {
     return this.store.state
+  }
+
+  /** 按会话用户的本地时区取日序号；没有时区来源时保持旧的 UTC epoch-day。 */
+  dayAt(timestamp) {
+    return dayOf(timestamp, this.timeZone ?? undefined)
   }
 
   /** 串行化写操作：日志顺序就是事实顺序。 */
@@ -154,11 +164,13 @@ export class Engine {
         // 只收真人提示：goal 轮次、时间上下文、审批等系统注入不是用户说的话。
         if (event.data?.source?.kind !== 'user') return
         this.lastUserAt = this.now()
+        const observedZone = normalizeTimeZone(event.data?.source?.clientTimeZone)
+        if (observedZone !== null) this.timeZone = observedZone
         const text = textOf(event.data?.content)
         // 轮次必须在「到达时」取，不能等到写入时再读 this.turn——否则同一批入队的消息会共用最后的轮次。
         const turn = this.turn
         if (text !== '') {
-          this.enqueue(() => this.recordObservation('user', text, turn))
+          this.enqueue(() => this.recordObservation('user', text, turn, observedZone ?? this.timeZone))
           void this.resolvePendingOperatorQuestion(text)
         }
       } else if (type === 'assistant/message') {
@@ -207,9 +219,9 @@ export class Engine {
     }
   }
 
-  async recordObservation(kind, text, turn) {
+  async recordObservation(kind, text, turn, timeZone = this.timeZone) {
     const seq = this.state.counters.obs + 1
-    const day = dayOf(this.now())
+    const day = this.dayAt(this.now())
     if (this.lastObservationDay !== null && day > this.lastObservationDay) {
       // 会话一直开着跨过午夜：先记下要折的那一天，finishTurn 再看有没有简报覆盖。
       this.pendingDayFold = this.lastObservationDay
@@ -223,6 +235,7 @@ export class Engine {
       turn,
       kind,
       epoch: this.state.epoch,
+      ...(normalizeTimeZone(timeZone) === null ? {} : { timeZone: normalizeTimeZone(timeZone) }),
       text: text.length > 200_000 ? `${text.slice(0, 200_000)}…[truncated]` : text,
     })
     this.state.counters.obs = seq
@@ -250,7 +263,7 @@ export class Engine {
     // 上下文 append 之后读它一次：产出候选，出口是收件箱（不阻塞回合）。
     this.scheduleConversationPass(turn)
     const now = this.now()
-    const today = dayOf(now)
+    const today = this.dayAt(now)
     const epoch = this.state.epoch
     const loops = [...this.state.loops.values()]
 
@@ -368,6 +381,7 @@ export class Engine {
         turn: this.turn,
         epoch: this.state.epoch,
         at,
+        ...(this.timeZone === null ? {} : { timeZone: this.timeZone }),
       })
       await appendRecord(this.store, 'loops', { op: 'create', loop })
       // 超限时按固定顺序折叠，不让模型裁量。
@@ -383,7 +397,7 @@ export class Engine {
     if (loop === undefined) throw new Error(`没有这条开环: ${id}`)
     const at = this.now()
     await this.enqueue(() =>
-      appendRecord(this.store, 'loops', { op: 'touch', loopId: id, at, day: dayOf(at), turn: this.turn, epoch: this.state.epoch }),
+      appendRecord(this.store, 'loops', { op: 'touch', loopId: id, at, day: this.dayAt(at), turn: this.turn, epoch: this.state.epoch }),
     )
     return this.state.loops.get(id)
   }
@@ -1026,6 +1040,16 @@ export class Engine {
     return [...this.state.jobs.values()]
   }
 
+  /** 接受账本 id（J-1）或宿主原生作业 id；返回账本 id，找不到时原样返回。 */
+  resolveJobId(jobId) {
+    const id = String(jobId ?? '')
+    if (this.state.jobs.has(id)) return id
+    for (const job of this.state.jobs.values()) {
+      if (job?.nativeJobId === id) return String(job.id)
+    }
+    return id
+  }
+
   /**
    * 在途作业的统一视图（status / L3 / 简报 / 右栏快照共用同一份）。
    * 只收「还活着」的作业：running / stalled / timeout 且结果尚未晚到。
@@ -1041,6 +1065,7 @@ export class Engine {
       const lastActivityAt = runtime?.lastActivityAt ?? null
       items.push({
         id: job.id,
+        nativeJobId: job.nativeJobId ?? null,
         label: job.label ?? job.id,
         branchId: job.branchId ?? null,
         state: job.state,
@@ -1083,25 +1108,26 @@ export class Engine {
     if (typeof jobId !== 'string' || jobId === '') throw new Error('tail 需要 jobId')
     if (typeof this.jobRuntime?.tail !== 'function') throw new Error('当前宿主不支持读取作业输出')
     const count = Math.max(1, Math.min(200, Number(lines) || 20))
-    return this.jobRuntime.tail(jobId, count)
+    return this.jobRuntime.tail(this.resolveJobId(jobId), count)
   }
 
   async cancelJob(jobId, reason = null) {
     if (typeof jobId !== 'string' || jobId === '') throw new Error('cancel 需要 jobId')
-    const job = this.state.jobs.get(jobId)
+    const id = this.resolveJobId(jobId)
+    const job = this.state.jobs.get(id)
     if (job === undefined) throw new Error(`没有这个作业：${jobId}`)
     if (job.state !== 'running' && job.state !== 'stalled' && job.state !== 'timeout') {
-      throw new Error(`作业 ${jobId} 已经结束（${job.state}），不需要取消`)
+      throw new Error(`作业 ${id} 已经结束（${job.state}），不需要取消`)
     }
     if (typeof this.jobRuntime?.cancel !== 'function') {
       throw new Error('当前宿主不支持取消：缺少子会话控制句柄')
     }
-    const receipt = await this.jobRuntime.cancel(jobId, { reason })
+    const receipt = await this.jobRuntime.cancel(id, { reason })
     await this.recordAction({
       action: '取消作业',
-      target: `O-${jobId}`,
+      target: `O-${id}`,
       result: reason === null || reason === undefined ? '按请求停住' : String(reason).slice(0, 120),
-      refs: [jobId],
+      refs: [id],
     }).catch(() => undefined)
     return receipt
   }
@@ -1112,13 +1138,14 @@ export class Engine {
    * apply=immediate 由宿主先插话再中断当前步。没有句柄时明确报不支持，不假装成功。
    */
   async steerJob(jobId, message, { apply = 'next_step' } = {}) {
-    const job = this.state.jobs.get(jobId)
+    const id = this.resolveJobId(jobId)
+    const job = this.state.jobs.get(id)
     if (job === undefined) throw new Error(`没有这个作业：${jobId}`)
     if (job.state !== 'running' && job.state !== 'stalled' && job.state !== 'timeout') {
-      throw new Error(`作业 ${jobId} 已经结束（${job.state}），不需要纠偏`)
+      throw new Error(`作业 ${id} 已经结束（${job.state}），不需要纠偏`)
     }
     if (job.childId === null || job.childId === undefined) {
-      throw new Error(`作业 ${jobId} 没有子会话，不能纠偏`)
+      throw new Error(`作业 ${id} 没有子会话，不能纠偏`)
     }
     const text = typeof message === 'string' ? message.trim() : ''
     if (text === '') throw new Error('纠偏消息不能为空')
@@ -1129,7 +1156,7 @@ export class Engine {
       throw new Error('当前宿主不支持纠偏：缺少子会话纠偏句柄')
     }
     // 账本由 operator 侧记（带 messageId）；这里只做桥，避免同一动作写两笔。
-    return this.jobRuntime.steer(jobId, text, { apply })
+    return this.jobRuntime.steer(id, text, { apply })
   }
 
   /** 晚到结果收尾：同开环上还没回答的超时问句显式标 superseded（不静默消失）。 */
@@ -1308,7 +1335,7 @@ export class Engine {
     if (total > DEFAULTS.briefingMaxChars) {
       throw new Error(`简报超过一屏（${total} 字 > ${DEFAULTS.briefingMaxChars}），重新折一次再写`)
     }
-    const record = { day: dayOf(this.now()), at: this.now(), ...fields }
+    const record = { day: this.dayAt(this.now()), at: this.now(), ...fields }
     await this.enqueue(() => appendRecord(this.store, 'briefings', record))
     return record
   }
@@ -1321,7 +1348,7 @@ export class Engine {
       appendRecord(this.store, 'observations', {
         seq,
         at: this.now(),
-        day: dayOf(this.now()),
+        day: this.dayAt(this.now()),
         turn: this.turn,
         kind: 'epoch',
         epoch: next,
@@ -1399,7 +1426,7 @@ export class Engine {
       })(),
       view: { widgets: this.listWidgets().slice(-3) },
       epoch: this.state.epoch,
-      day: dayOf(this.now()),
+      day: this.dayAt(this.now()),
       loops: {
         active: loops
           .filter((loop) => loop.status === 'active')
@@ -1682,7 +1709,7 @@ export class Engine {
    * 与 snapshot.audit 的尾部采样不同：这里读磁盘上的原始 JSONL，从最新可以无缺口翻到最早。
    */
   auditPage(input = {}) {
-    const rows = collectAuditRows(this.stateDir, this.shared?.path ?? null)
+    const rows = collectAuditRows(this.stateDir, this.shared?.path ?? null, { timeZone: this.timeZone ?? undefined })
     return pageAuditRows(rows, input)
   }
 
@@ -1703,7 +1730,7 @@ export class Engine {
         source: input?.source ?? 'mind',
         status: 'open',
         createdAt: at,
-        createdDay: dayOf(at),
+        createdDay: this.dayAt(at),
         settledAt: null,
       }
       await appendRecord(this.store, 'drafts', { op: 'create', draft })
@@ -1732,7 +1759,7 @@ export class Engine {
 
   /** 草稿天轴老化：一周没碰自动丢（SPEC §5.6）。返回被丢的 id。 */
   async expireDrafts({ today } = {}) {
-    const day = today ?? dayOf(this.now())
+    const day = today ?? this.dayAt(this.now())
     const expired = []
     for (const draft of this.state.drafts.values()) {
       if (draft.status !== 'open') continue
@@ -1752,7 +1779,7 @@ export class Engine {
     if (value === '') throw new Error('隔夜更新不能为空')
     const briefing = this.latestBriefing()
     if (briefing === null) throw new Error('还没有任何交接简报，先写一份主体再追加更新')
-    const record = { kind: 'overnight', day: dayOf(this.now()), at: this.now(), text: value, afterBriefingAt: briefing.at }
+    const record = { kind: 'overnight', day: this.dayAt(this.now()), at: this.now(), text: value, afterBriefingAt: briefing.at }
     await this.enqueue(() => appendRecord(this.store, 'briefings', record))
     return record
   }
@@ -2065,7 +2092,7 @@ export class Engine {
     const running = [...this.state.jobs.values()]
       .filter((job) => {
         if (job.state !== 'running' && job.state !== 'stalled' && job.state !== 'timeout') return false
-        const startedDay = Number.isFinite(job.startedAt) ? dayOf(job.startedAt) : null
+        const startedDay = Number.isFinite(job.startedAt) ? this.dayAt(job.startedAt) : null
         return startedDay === null || startedDay <= day
       })
       .map((job) => `${job.id} ${job.label}`)
@@ -2092,7 +2119,7 @@ export class Engine {
    * 整理盘外素材并记一条 hard-break；L3 在当天持续提醒，直到 Mind 写了新简报。
    */
   async detectGap() {
-    const today = dayOf(this.now())
+    const today = this.dayAt(this.now())
     const human = this.state.observations.filter(
       (entry) => entry.kind === 'user' || entry.kind === 'assistant',
     )
@@ -2666,7 +2693,7 @@ export class Engine {
     const at = this.now()
     const proposal = makeProposal({
       id: `A-${this.state.counters.fold + 1}`,
-      day: day ?? dayOf(at),
+      day: day ?? this.dayAt(at),
       epoch: this.state.epoch,
       archive: archive ?? built.archive,
       covered: built.covered,
@@ -2807,7 +2834,7 @@ export class Engine {
   recall({ query = null, entity = null, loop = null, branch = null, sinceDay = null, limit = 20 } = {}) {
     const needle = query === null ? null : String(query).toLowerCase()
     const match = (text) => (needle === null ? true : String(text ?? '').toLowerCase().includes(needle))
-    const dayOk = (at) => (sinceDay === null ? true : dayOf(at) >= sinceDay)
+    const dayOk = (at) => (sinceDay === null ? true : this.dayAt(at) >= sinceDay)
     const hits = []
 
     for (const entry of searchIndex(this.state.details, { query, entity, loop, branch, sinceDay, limit: 50 })) {
@@ -2818,7 +2845,7 @@ export class Engine {
       if (loop !== null && !(note.loops ?? []).includes(loop)) continue
       if (branch !== null && note.branch !== branch) continue
       if (!match(`${note.claim} ${note.why} ${note.detail ?? ''}`)) continue
-      hits.push({ kind: 'note', id: note.id, at: note.at, day: dayOf(note.at), text: note.claim })
+      hits.push({ kind: 'note', id: note.id, at: note.at, day: this.dayAt(note.at), text: note.claim })
     }
     for (const entry of this.state.observations) {
       if (entry.kind !== 'user' && entry.kind !== 'assistant') continue
@@ -2831,14 +2858,14 @@ export class Engine {
       if (!dayOk(entry.createdAt)) continue
       const blob = `${entry.label} ${entry.summary} ${entry.context?.premise ?? ''} ${(entry.context?.quotes ?? []).join(' ')}`
       if (!match(blob)) continue
-      hits.push({ kind: 'branch', id: entry.id, at: entry.createdAt, day: dayOf(entry.createdAt), text: `${entry.label}｜${entry.summary}` })
+      hits.push({ kind: 'branch', id: entry.id, at: entry.createdAt, day: this.dayAt(entry.createdAt), text: `${entry.label}｜${entry.summary}` })
     }
     for (const fact of this.state.facts.values()) {
       if (!match(fact.claim)) continue
       const at = fact.revisedAt ?? fact.createdAt ?? 0
       if (!dayOk(at)) continue
       if (entity !== null && !String(fact.claim).includes(entity)) continue
-      hits.push({ kind: 'fact', id: fact.id, at, day: dayOf(at), text: fact.claim })
+      hits.push({ kind: 'fact', id: fact.id, at, day: this.dayAt(at), text: fact.claim })
     }
 
     return hits.sort((a, b) => b.at - a.at).slice(0, limit)
@@ -2897,7 +2924,7 @@ export class Engine {
       session: this.sessionId,
       turn: this.turn,
       epoch: this.state.epoch,
-      day: dayOf(this.now()),
+      day: this.dayAt(this.now()),
       observations: this.state.counters.obs,
       loops: {
         active: loops.filter((loop) => loop.status === 'active').length,
@@ -2986,7 +3013,7 @@ export class Engine {
    */
   renderL3() {
     const lines = []
-    const today = dayOf(this.now())
+    const today = this.dayAt(this.now())
     const hardBreak = [...this.state.briefings]
       .reverse()
       .find((record) => record.kind === 'hard-break' && record.detectedDay === today)
@@ -3042,7 +3069,7 @@ export class Engine {
     }
 
     // 需你决定：阻塞、收工与折叠。低置信结论随简报留待核对。
-    const today2 = dayOf(this.now())
+    const today2 = this.dayAt(this.now())
     const wroteToday = this.state.briefings.some(
       (record) => record.day === today2 && (record.kind === undefined || record.kind === null),
     )
@@ -3176,7 +3203,7 @@ export class Engine {
     this.l3Prepared = {
       ...fresh,
       version: this.state.l3Version ?? 0,
-      day: dayOf(this.now()),
+      day: this.dayAt(this.now()),
       idleBucket: this.idleSignal()?.bucket ?? null,
       jobsBucket: this.l3JobsBucket(),
     }
@@ -3186,7 +3213,7 @@ export class Engine {
   /** 取当前可用的 L3：预装配快照版本匹配就用它；否则现算一次（首轮无快照 / 有变更）。 */
   l3Snapshot() {
     const version = this.state.l3Version ?? 0
-    const day = dayOf(this.now())
+    const day = this.dayAt(this.now())
     const idleBucket = this.idleSignal()?.bucket ?? null
     const jobsBucket = this.l3JobsBucket()
     if (

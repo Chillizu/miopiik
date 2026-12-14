@@ -244,6 +244,79 @@ test('createOperator：传入 model 时向 startActivation 注入 request.agentO
   resolveActivation({ stopReason: 'completed', output: [{ type: 'text', text: 'done' }] })
 })
 
+test('Operator 镜像到原生 ctx.jobs：owner、输出、取消与完成都走同一生命周期', async () => {
+  const h = makeMockHarness({ stallMs: 60_000 })
+  const originalGet = h.ctx.get
+  const native = { starts: [], waits: [], output: [], spec: null, hooks: null, handle: null }
+  native.start = (spec) => {
+    native.spec = spec
+    native.starts.push(spec)
+    native.handle = {
+      id: 'operator-test-1',
+      append(text) {
+        native.output.push(text)
+      },
+      updateProgress() {},
+    }
+    native.hooks = spec.run(native.handle)
+    return 'operator-test-1'
+  }
+  native.wait = (id, ms, caller) => {
+    native.waits.push({ id, ms, caller })
+    return new Promise(() => {})
+  }
+  h.ctx.get = (name) => (name === 'jobs' ? native : originalGet(name))
+
+  const started = await h.operator.start({
+    agent: { id: 'parent-session-1', session: { id: 'parent-session-1' } },
+    engine: h.engine,
+    input: { goal: '镜像原生作业', draft: true },
+  })
+  assert.equal(started.nativeJobId, 'operator-test-1')
+  assert.equal(native.starts.length, 1)
+  assert.equal(native.spec.kind, 'operator')
+  assert.equal(native.spec.owner, 'parent-session-1')
+  assert.equal(h.jobs.get('J-1')?.nativeJobId, 'operator-test-1')
+  assert.equal(native.waits.length, 1)
+  assert.equal(native.waits[0].caller, 'parent-session-1')
+  assert.ok(native.waits[0].ms >= 60_000)
+
+  h.ctx.emit('session/event', { id: 'child-session-1' }, {
+    type: 'tool/call',
+    data: { name: 'bash', arguments: '{"file_path":"a.txt"}' },
+  })
+  assert.ok(native.output.join('').includes('bash a.txt'))
+
+  native.hooks.cancel('user stop')
+  const outcome = await native.hooks.done
+  assert.equal(outcome.status, 'killed')
+})
+
+test('Operator 正常结束时原生作业结算为 completed', async () => {
+  const h = makeMockHarness({ stallMs: 60_000 })
+  const originalGet = h.ctx.get
+  let hooks
+  h.ctx.get = (name) => {
+    if (name !== 'jobs') return originalGet(name)
+    return {
+      start(spec) {
+        hooks = spec.run({ append() {}, updateProgress() {} })
+        return 'operator-test-1'
+      },
+      wait: () => new Promise(() => {}),
+    }
+  }
+  await h.operator.start({
+    agent: { id: 'parent-session-1', session: { id: 'parent-session-1' } },
+    engine: h.engine,
+    input: { goal: '正常完成', draft: true },
+  })
+  h.resolveActivation({ stopReason: 'completed', output: [{ type: 'text', text: '完成' }] })
+  const outcome = await hooks.done
+  assert.equal(outcome.status, 'completed')
+  assert.equal(outcome.detail, 'completed')
+})
+
 test('createOperator 无进展守夜：父会话活跃不会掩盖卡住的子会话，子会话事件会推进观测计数', async () => {
   // 1) 父会话持续活跃，但子会话完全无事件 -> 应当判定 stalled
   const h1 = makeMockHarness({ stallMs: 60, timeoutMs: 2000 })

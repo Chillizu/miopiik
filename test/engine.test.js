@@ -45,6 +45,36 @@ test('观测：只收用户真人消息与助手最终消息，append-only', asy
   }
 })
 
+test('用户时区进入账本：本地自然日、开环 day 与回放后延续', async () => {
+  const ctx = await fixture()
+  try {
+    // UTC 12-14 16:30 = 上海 12-15 00:30。
+    const at = Date.UTC(2026, 11, 14, 16, 30, 0)
+    ctx.engine.now = () => at
+    ctx.engine.observe({
+      type: 'user/message',
+      data: {
+        source: { kind: 'user', clientTimeZone: 'Asia/Shanghai' },
+        content: [{ type: 'text', text: '跨午夜前的一句话' }],
+      },
+    })
+    await ctx.engine.queue
+    const observed = ctx.engine.state.observations.find((entry) => entry.kind === 'user')
+    assert.equal(observed?.timeZone, 'Asia/Shanghai')
+    assert.equal(observed?.day, Math.floor(Date.UTC(2026, 11, 15) / DAY))
+
+    const loop = await ctx.engine.addLoop({ text: '用本地日', type: 'promise' })
+    assert.equal(loop.lastTouchedDay, Math.floor(Date.UTC(2026, 11, 15) / DAY))
+
+    const reopenedStore = await openStore(ctx.dir, 'session-1')
+    const reopened = new Engine({ store: reopenedStore, sessionId: 'session-1', now: () => at })
+    assert.equal(reopened.timeZone, 'Asia/Shanghai')
+    assert.equal(reopened.dayAt(at), Math.floor(Date.UTC(2026, 11, 15) / DAY))
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
 test('开环：登记、进 sections、闭合后消失，且跨回放存活', async () => {
   const ctx = await fixture()
   try {

@@ -60,7 +60,7 @@ export function registerTools(ctx, engines, operator, services = {}) {
     tool({
       name: 'ink_jobs',
       description:
-        'Background jobs: list what is actually running (state, elapsed, last activity, last file, whether it can be stopped), read the tail of one job\'s recent output, stop one, or steer one. Use list before claiming "nothing is running"; stop only when the direction is clearly wrong or the user asked to stop. Steer (纠偏) is different from stop: it sends one new instruction into the same live child session instead of killing it.',
+        'Background jobs: list what is actually running (state, elapsed, last activity, last file, whether it can be stopped), read the tail of one job\'s recent output, stop one, or steer one. Operator jobs are also mirrored as native host jobs, so job_list / job_output / job_kill can see them under their native ids; this tool accepts either id. Use list before claiming "nothing is running"; stop only when the direction is clearly wrong or the user asked to stop. Steer (纠偏) is different from stop: it sends one new instruction into the same live child session instead of killing it.',
       parameters: {
         type: 'object',
         properties: {
@@ -730,7 +730,7 @@ export function registerTools(ctx, engines, operator, services = {}) {
     tool({
       name: 'ink_recall',
       description:
-        'Look back: search the detail index by keyword, entity, open thread, branch, or day. The ledger keeps full detail on disk; this finds which entries exist, then reads one back by its hash. Use it when you need something specific from long ago rather than the recent window.',
+        'Look back: search the detail index by keyword, entity, open thread, branch, or day. A keyword-only query also adds native session full-text hits for tool calls/results and other non-chat events. The ledger keeps full detail on disk; this finds which entries exist, then reads one back by its hash. Use it when you need something specific from long ago rather than the recent window.',
       parameters: {
         type: 'object',
         properties: {
@@ -751,15 +751,59 @@ export function registerTools(ctx, engines, operator, services = {}) {
           if (text === null) throw new Error(`没有这份详情: ${args.read}`)
           return { hash: args.read, text }
         }
+        const limit = args.limit ?? 20
         const hits = engine.recall({
           query: args.query ?? null,
           entity: args.entity ?? null,
           loop: args.loop ?? null,
           branch: args.branch ?? null,
           sinceDay: args.sinceDay ?? null,
-          limit: args.limit ?? 20,
+          limit,
         })
-        return { count: hits.length, hits }
+        // 对话原文与工具事件的全文检索交给宿主原生 sessionQuery（FTS5）。
+        // 只在纯关键词查询时补充，避免跨过 loop/branch/entity/sinceDay 的过滤语义。
+        const onlyQuery = typeof args.query === 'string'
+          && args.query.trim() !== ''
+          && args.entity === undefined
+          && args.loop === undefined
+          && args.branch === undefined
+          && args.sinceDay === undefined
+        if (!onlyQuery) return { count: hits.length, hits }
+        const queryEngine = (() => {
+          try {
+            return ctx.get('sessionQuery')
+          } catch {
+            return undefined
+          }
+        })()
+        if (typeof queryEngine?.searchEvents !== 'function') return { count: hits.length, hits }
+        try {
+          const page = await queryEngine.searchEvents({
+            sessionId: engine.sessionId,
+            query: args.query.trim(),
+            limit: Math.max(1, Math.min(50, Number(limit) || 20)),
+          })
+          const native = (Array.isArray(page?.items) ? page.items : [])
+            // 用户/助手文本已经由 Ink 账本的观测命中；这里补原生覆盖的工具调用、结果、todo 等。
+            .filter((item) => item?.type !== 'user/message' && item?.type !== 'assistant/message')
+            .map((item) => {
+              const at = Number.isFinite(item?.time) ? item.time : 0
+              return {
+                kind: 'transcript',
+                id: `seq:${String(item?.seq ?? '')}`,
+                at,
+                day: engine.dayAt(at),
+                type: String(item?.type ?? ''),
+                text: String(item?.snippet ?? '').slice(0, 240),
+              }
+            })
+          if (native.length === 0) return { count: hits.length, hits }
+          const merged = [...hits, ...native].sort((a, b) => (b.at ?? 0) - (a.at ?? 0)).slice(0, limit)
+          return { count: merged.length, hits: merged }
+        } catch {
+          // 宿主搜索未开启或失败时保持账本检索结果，不把本来可用的召回弄挂。
+          return { count: hits.length, hits }
+        }
       },
     }),
   )

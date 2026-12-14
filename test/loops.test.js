@@ -7,6 +7,7 @@ import {
   asQuestion,
   dayOf,
   makeLoop,
+  normalizeTimeZone,
   overflowToDormant,
   statusOf,
 } from '../host/loops.js'
@@ -26,6 +27,29 @@ function loopAt(index, at) {
 test('dayOf 是天轴整数', () => {
   assert.equal(Number.isInteger(BASE_DAY), true)
   assert.equal(dayOf(BASE_DAY * DAY + 5), BASE_DAY)
+})
+
+test('dayOf 按浏览器时区切自然日；UTC 口径保持不变', () => {
+  // UTC 12-14 16:30 在上海已经是 12-15 00:30。
+  const at = Date.UTC(2026, 11, 14, 16, 30, 0)
+  const utcDay = Math.floor(Date.UTC(2026, 11, 14) / DAY)
+  const shanghaiDay = Math.floor(Date.UTC(2026, 11, 15) / DAY)
+  assert.equal(dayOf(at), utcDay)
+  assert.equal(dayOf(at, 'Asia/Shanghai'), shanghaiDay)
+  assert.equal(dayOf(at, 'Not/AZone'), utcDay, '无效时区退回旧口径')
+})
+
+test('normalizeTimeZone：只接受有效 IANA 名', () => {
+  assert.equal(normalizeTimeZone(' Asia/Shanghai '), 'Asia/Shanghai')
+  assert.equal(normalizeTimeZone(''), null)
+  assert.equal(normalizeTimeZone('Not/AZone'), null)
+  assert.equal(normalizeTimeZone(null), null)
+})
+
+test('makeLoop 按传入时区记 lastTouchedDay', () => {
+  const at = Date.UTC(2026, 11, 14, 16, 30, 0)
+  const loop = makeLoop({ id: 'L-1', text: 'x', type: 'promise', at, timeZone: 'Asia/Shanghai' })
+  assert.equal(loop.lastTouchedDay, Math.floor(Date.UTC(2026, 11, 15) / DAY))
 })
 
 test('老化阈值：2 天休眠、7 天折成一行（SPEC §5.6）', () => {

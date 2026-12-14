@@ -7,7 +7,11 @@
 - **「看似已解」进 L3**：`suggestedClose` 不再只躺在 sections 里。L3 增加一行 `[简报] 看似已解：L-x「…」…；确认后 ink_loops close 或 drop`（最多两条），章程承诺过的提示终于可达；闭合权仍在 Mind。
 - **试做门不再被 Mind 的派发时序锁死**：`dueTrialIntents` 从「该分支上没有任何 job」改为「没有在跑的 job」，并给每份批准记 `trialDispatched`（按用户原话 `U-n` 去重）；已完成的 job 不再永久关闭 Ink 的试做通道，同一份批准也不会每轮重复派。
 - **仍是窄门**：必须 `intent.agreed=true`、批准来自最新一条用户原话、`verdict=try` 且引用该原话、六要素契约齐全；没有新增「Ink 自主额度」。
-- **测试**：新增 `test/ink-delivery.test.js`（L3 必达、锁死修复、幂等、授权不跨消息、派发标记）；`npm test` 349 项，348 通过、1 跳过。
+- **原生后台任务镜像**：Operator 派发同时登记为宿主 `ctx.jobs` 作业（owner 为父会话）；原生 `job_list` / `job_output` / `job_kill` 可查看并停止，进度行同步进原生输出环。通过原生 `wait` 保持作业被等待，避免原生完成通知绕过 Ink；`ink_jobs` 与引擎作业接口同时接受 `J-n` 和原生 id。
+- **本地时区日轴**：从 `user/message` 的 `source.clientTimeZone` 读取浏览器时区并随观测账本持久化；开环老化、简报、草稿和审计按本地自然日计算，缺少时区来源时回退旧的 UTC 口径。
+- **原生全文检索补充**：`ink_recall` 的纯关键词查询会补充 `ctx.sessionQuery` 对工具调用、工具结果等非对话事件的全文命中；宿主搜索不可用时退回账本检索。
+- **文档清理**：内部取证与计划类 md 移出发布仓库；仓库保留实现、迁移、兼容性和发布说明。
+- **测试**：`npm test` 357 项，356 通过、1 项既有跳过；覆盖 `test/ink-delivery.test.js`、时区、原生作业镜像与原生全文检索。
 
 ## miopiik-dsh 0.4.1
 

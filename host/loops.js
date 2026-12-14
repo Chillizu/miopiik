@@ -28,8 +28,64 @@ export const FOLDED_AFTER_DAYS = DEFAULTS.foldedAfterDays
 
 const DAY_MS = 24 * 60 * 60 * 1000
 
-/** 一天的整数序号，用于天轴老化。 */
-export function dayOf(timestamp) {
+const dayFormatters = new Map()
+
+/**
+ * 归一化一个 IANA 时区名；无效或缺失返回 null。
+ * 浏览器把用户时区写在 user/message 的 source.clientTimeZone 里，插件据此切本地日。
+ */
+export function normalizeTimeZone(value) {
+  if (typeof value !== 'string') return null
+  const zone = value.trim()
+  if (zone === '') return null
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: zone }).format(0)
+    return zone
+  } catch {
+    return null
+  }
+}
+
+/** 取一个时区的日期格式化器；缓存，避免每条事件都新建。 */
+function dayFormatter(timeZone) {
+  const zone = normalizeTimeZone(timeZone)
+  if (zone === null) return null
+  let formatter = dayFormatters.get(zone)
+  if (formatter === undefined) {
+    formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: zone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    })
+    dayFormatters.set(zone, formatter)
+  }
+  return formatter
+}
+
+/**
+ * 一天的整数序号，用于天轴老化。
+ * 传入 IANA 时区时按该时区的本地自然日计算；不传或时区无效时保持旧的 UTC epoch-day，
+ * 供旧账本和没有浏览器时区来源的运行/测试继续使用。
+ */
+export function dayOf(timestamp, timeZone) {
+  const formatter = dayFormatter(timeZone)
+  if (formatter === null) return Math.floor(timestamp / DAY_MS)
+  try {
+    let year = NaN
+    let month = NaN
+    let day = NaN
+    for (const part of formatter.formatToParts(new Date(timestamp))) {
+      if (part.type === 'year') year = Number(part.value)
+      else if (part.type === 'month') month = Number(part.value)
+      else if (part.type === 'day') day = Number(part.value)
+    }
+    if (Number.isFinite(year) && Number.isFinite(month) && Number.isFinite(day)) {
+      return Math.floor(Date.UTC(year, month - 1, day) / DAY_MS)
+    }
+  } catch {
+    // 非法时间戳或格式化失败时退回旧的 UTC 口径。
+  }
   return Math.floor(timestamp / DAY_MS)
 }
 
@@ -47,7 +103,7 @@ export function makeLoop(input) {
     epoch: input.epoch ?? 0,
     createdAt: at,
     lastTouchedAt: at,
-    lastTouchedDay: dayOf(at),
+    lastTouchedDay: dayOf(at, input.timeZone),
     closedAt: null,
     closedBy: null,
   }

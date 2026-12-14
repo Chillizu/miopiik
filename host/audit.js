@@ -64,11 +64,11 @@ function buildIndex(log, records) {
  * id 是操作对象的账本 id（同一对象的多条操作行共用 id，靠 kind/at 区分）。
  * actor 只写记录里真正可判定的字段，判不出的用引擎默认（不凭空造）。
  */
-function mapRecord(log, record, index, { sharedScope = false } = {}) {
+function mapRecord(log, record, index, { sharedScope = false, timeZone } = {}) {
   if (record === null || typeof record !== 'object') return null
   const base = (at, kind, actor, claim, refs, extra = {}) => {
     if (!Number.isFinite(at)) return null
-    const row = { id: String(extra.id ?? ''), at, day: dayOf(at), kind, actor, claim: String(claim ?? ''), refs }
+    const row = { id: String(extra.id ?? ''), at, day: dayOf(at, timeZone), kind, actor, claim: String(claim ?? ''), refs }
     if (extra.branch !== undefined && extra.branch !== null) row.branch = extra.branch
     const detail = short(extra.detail)
     if (detail !== null) row.detail = detail
@@ -323,7 +323,7 @@ function mapRecord(log, record, index, { sharedScope = false } = {}) {
  * 收集一个会话的全量流水行（含工作区共享事实的操作行）。
  * 每次现读磁盘上的 JSONL：append-only，读文件就是读真相，不做缓存（错缓存比慢更糟）。
  */
-export function collectAuditRows(dir, sharedPath = null) {
+export function collectAuditRows(dir, sharedPath = null, { timeZone = undefined } = {}) {
   const rows = []
   let seq = 0
   for (const log of AUDIT_LOGS) {
@@ -337,7 +337,7 @@ export function collectAuditRows(dir, sharedPath = null) {
     const records = readLog(path)
     const index = buildIndex(log, records)
     for (const record of records) {
-      const row = mapRecord(log, record, index)
+      const row = mapRecord(log, record, index, { timeZone })
       if (row !== null) rows.push({ ...row, seq: (seq += 1) })
     }
   }
@@ -352,7 +352,7 @@ export function collectAuditRows(dir, sharedPath = null) {
     })()
     const index = buildIndex('facts', records)
     for (const record of records) {
-      const row = mapRecord('facts', record, index, { sharedScope: true })
+      const row = mapRecord('facts', record, index, { sharedScope: true, timeZone })
       if (row !== null) rows.push({ ...row, seq: (seq += 1) })
     }
   }

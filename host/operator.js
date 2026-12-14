@@ -30,6 +30,8 @@ const TAIL_LINE_CHARS = 200
 const LIVE_JOB_STATES = Object.freeze(['running', 'stalled', 'timeout', 'paused'])
 /** 可以纠偏的作业状态：已结束的不再自动恢复。 */
 const STEERABLE_JOB_STATES = Object.freeze(['running', 'stalled', 'timeout'])
+/** 原生作业保持“被等待”的时长：避免原生完成通知绕过 Ink 直接注入 Mind。 */
+const NATIVE_WAIT_MS = 2_147_000_000
 
 /** 写范围归一化：trim 并去掉尾斜杠，空串丢弃（宿主规则要求先做这一步再比）。 */
 function scopeKey(value) {
@@ -231,6 +233,8 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
   const running = new Map()
   const childEngines = new Map()
   const childProgress = new Map()
+  // 子会话 → 原生 ctx.jobs 句柄：进度行同步写进原生作业输出环。
+  const nativeHandles = new Map()
   // 子会话最近动静（tail/runtime 的数据源）：lines + files 各一个环形缓冲。
   const progress = new Map()
   const hasSessionEventBus = typeof ctx?.on === 'function'
@@ -244,11 +248,18 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     return entry
   }
 
-  const rememberLine = (entry, line) => {
+  const rememberLine = (entry, line, nativeHandle = null) => {
     const text = clipTailLine(line)
     if (text === '') return
     entry.lines.push(text)
     if (entry.lines.length > TAIL_LINE_LIMIT) entry.lines.splice(0, entry.lines.length - TAIL_LINE_LIMIT)
+    if (nativeHandle !== null && nativeHandle !== undefined) {
+      try {
+        nativeHandle.append(`${text}\n`)
+      } catch {
+        // 原生作业可见面失败不影响 Operator 自己的 tail 与账本。
+      }
+    }
   }
 
   const rememberFile = (entry, file) => {
@@ -261,6 +272,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
   /** 把一条 session/event 折成进度行：只认工具调用/结果、助手消息与回合边界。 */
   const trackChildEvent = (childId, event) => {
     const entry = progressFor(childId)
+    const nativeHandle = nativeHandles.get(childId) ?? null
     entry.lastAt = Date.now()
     const type = event?.type
     if (type === 'tool/call') {
@@ -268,22 +280,22 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
       const name = String(data.name ?? data.toolName ?? 'tool')
       const args = toolArguments(data.arguments)
       const file = toolFile(args)
-      rememberLine(entry, file === null ? name : `${name} ${file}`)
+      rememberLine(entry, file === null ? name : `${name} ${file}`, nativeHandle)
       if (file !== null && /write|edit/iu.test(name)) rememberFile(entry, file)
       return
     }
     if (type === 'tool/result') {
       const name = String(event.data?.message?.source?.toolName ?? event.data?.meta?.name ?? 'tool')
       const line = firstLine(contentText(event.data?.message?.content))
-      rememberLine(entry, line === '' ? `${name} 已返回` : line)
+      rememberLine(entry, line === '' ? `${name} 已返回` : line, nativeHandle)
       return
     }
     if (type === 'assistant/message') {
-      rememberLine(entry, firstLine(contentText(event.data?.message?.content)))
+      rememberLine(entry, firstLine(contentText(event.data?.message?.content)), nativeHandle)
       return
     }
     if (type === 'turn/end') {
-      rememberLine(entry, '回合结束')
+      rememberLine(entry, '回合结束', nativeHandle)
     }
   }
 
@@ -607,6 +619,75 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
 
     running.set(jobId, { activation, timer, stallTimer, softTimer, engine, agent, cancelRequested: false, cancelReason: null })
 
+    // 把 Operator 作业镜像进宿主原生 ctx.jobs：原生 job_list / job_output / job_kill
+    // 与会话面板都能看见并控制它。原生作业只做可见/控制面，结果仍由 Ink 编译后投递。
+    let nativeJobId = null
+    const nativeJobs = (() => {
+      try {
+        return ctx.get('jobs')
+      } catch {
+        return undefined
+      }
+    })()
+    if (typeof nativeJobs?.start === 'function' && typeof nativeJobs?.wait === 'function') {
+      let resolveNativeDone
+      const nativeDone = new Promise((resolve) => {
+        resolveNativeDone = resolve
+      })
+      let nativeSettled = false
+      let nativeCanceled = false
+      const settleNative = (status, detail) => {
+        if (nativeSettled) return
+        nativeSettled = true
+        resolveNativeDone({
+          status,
+          ...(detail === undefined || detail === null ? {} : { detail: String(detail).slice(0, 200) }),
+        })
+      }
+      const ownerId = String(agent.id ?? agent.session?.id ?? engine.sessionId)
+      try {
+        nativeJobId = nativeJobs.start({
+          kind: 'operator',
+          label: `O-${jobId} ${String(input.goal ?? '').slice(0, 60)}`,
+          owner: ownerId,
+          run(handle) {
+            nativeHandles.set(String(activation.childId), handle)
+            return {
+              cancel: (reason) => {
+                nativeCanceled = true
+                void cancel(jobId, { reason: typeof reason === 'string' ? reason : null })
+              },
+              done: nativeDone,
+            }
+          },
+        })
+      } catch (error) {
+        warn(`宿主后台任务注册失败（不影响 Operator 派发）：${String(error?.message ?? error).slice(0, 120)}`)
+      }
+      if (nativeJobId !== null && nativeJobId !== undefined) {
+        // 让原生作业始终保持“被等待”，tool-jobs 就不会再投一条完成通知绕过 Ink。
+        // wait 的超时只是保护上限；Operator 通常远小于这个时间。
+        try {
+          void Promise.resolve(nativeJobs.wait(String(nativeJobId), NATIVE_WAIT_MS, ownerId)).catch(() => undefined)
+        } catch {
+          // wait 不可用时只失去通知抑制，不影响 Operator 的 Ink 收尾。
+        }
+        void activation.result.then(
+          (result) => {
+            const stop = result?.stopReason
+            const canceled = nativeCanceled || running.get(jobId)?.cancelRequested === true || stop === 'canceled' || stop === 'aborted'
+            settleNative(canceled ? 'killed' : stop === 'completed' ? 'completed' : 'failed', stop)
+            nativeHandles.delete(String(activation.childId))
+          },
+          (error) => {
+            settleNative(nativeCanceled ? 'killed' : 'failed', error?.message ?? error)
+            nativeHandles.delete(String(activation.childId))
+          },
+        )
+        await engine.updateJob(jobId, { nativeJobId: String(nativeJobId) }).catch(() => undefined)
+      }
+    }
+
     // 任务板归中间层（Ink）——这里只是把契约交给它开卡。
     const teamTask = await (async () => {
       try {
@@ -783,7 +864,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
         }
       })
 
-    return { jobId, loopId: loop.id, childId: String(activation.childId), provider }
+    return { jobId, loopId: loop.id, childId: String(activation.childId), provider, nativeJobId }
   }
 
   const list = () => [...running.keys()]
