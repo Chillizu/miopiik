@@ -276,5 +276,6 @@
 | `docs/analysis/visible-layer-and-charter.md` | L3/status/简报/收件箱 15 项缺口（G1–G15）、最小改动设计、章程 11 条草案、8 个测试点、边界检查 |
 | `/home/data/Projects/Mio/Diya/docs/operator-control-gap.md` | 原始需求文档（§3 已校正三处时序） |
 | `docs/analysis/plugin-intelligence-impact.md` | 插件对模型行为/开销的量化取证：静态开销约 1.4%（首请求 15.8%）、派发链 2.2× tokens、章程行为重定向；含 A/B 协议 |
+| `docs/analysis/ink-utilization.md` | Diya 会话里 Ink 的实际作用：独立派发 0/27、compile 事实引用 1/152、开环 0/167、94 次额外模型调用占未缓存输入 25–31%；分支卡 3 张被 27/27 采纳 |
 
 > 后续验证（未在本次做）：0.3.0-rc.1 实机回归；真实 `session/event` payload 取样确认 `tool/call` 字段与工具名；宿主客户端右栏作业区的渲染验证。
