@@ -37,10 +37,11 @@ export function lossless(value) {
   }
 }
 
-export const INK_TOOL_NAMES = Object.freeze(['ink_status', 'ink_loops', 'ink_facts', 'ink_inbox', 'ink_dispatch', 'ink_commit', 'ink_brief', 'ink_epoch', 'ink_draft', 'ink_branch', 'ink_fold', 'ink_recall'])
+export const INK_TOOL_NAMES = Object.freeze(['ink_status', 'ink_jobs', 'ink_loops', 'ink_facts', 'ink_inbox', 'ink_dispatch', 'ink_commit', 'ink_brief', 'ink_epoch', 'ink_draft', 'ink_branch', 'ink_fold', 'ink_recall'])
 
 const MAX_L3_LINES = 12
 const L3_BRIEF_CHARS = 400
+const L3_JOB_CHARS = 180
 
 /** 从内容块里取纯文本（观测只收真人提示与助手最终消息，不碰思维链）。 */
 export function textOf(content) {
@@ -52,14 +53,22 @@ export function textOf(content) {
     .trim()
 }
 
+/** 天序号 → 可读日期（MM-DD）。dayOf 是 UTC epoch-day，这里用同一口径换算。 */
+export function dayLabel(day) {
+  if (!Number.isFinite(day)) return '未知日期'
+  return new Date(day * 24 * 60 * 60 * 1000).toISOString().slice(5, 10)
+}
+
 export class Engine {
-  constructor({ store, sessionId, now = () => Date.now(), config = null, ctx = null, warn = null, modelHint = null }) {
+  constructor({ store, sessionId, now = () => Date.now(), config = null, ctx = null, warn = null, modelHint = null, jobRuntime = null }) {
     this.store = store
     this.shared = store.shared ?? null
     this.config = config ?? {}
     this.ctx = ctx
     this.warn = warn
     this.modelHint = modelHint
+    // 子会话控制句柄（host 注入）：inspect/tail/cancel。缺省时只读视图退化为无运行时细节。
+    this.jobRuntime = jobRuntime
     this._queueDepth = 0
     this._conversationPassBusy = false
     // 忙时后来的回合不能丢：记下最后一条，当前 pass 结束后补跑。
@@ -257,6 +266,11 @@ export class Engine {
         (record) => record.day === foldDay && (record.kind === undefined || record.kind === 'auto-materials'),
       )
       if (!covered) await this.foldDayNow(foldDay)
+      // 进程跨夜常驻时 detectGap 不会再跑，断点记录必须在这里补：否则盘外素材是死记录。
+      const hasBreak = this.state.briefings.some((record) => record.kind === 'hard-break' && record.day === foldDay)
+      if (!hasBreak) {
+        await appendRecord(this.store, 'briefings', { kind: 'hard-break', day: foldDay, detectedDay: today, at: now })
+      }
       await this.foldInkContextNow('day')
     }
     this.pendingDayFold = null
@@ -973,6 +987,152 @@ export class Engine {
   }
 
   /**
+   * 在途作业的统一视图（status / L3 / 简报 / 右栏快照共用同一份）。
+   * 只收「还活着」的作业：running / stalled / timeout 且结果尚未晚到。
+   * 运行时细节（最后动静、最近文件）从 host 注入的 jobRuntime 取；没有就是 null，不猜。
+   */
+  liveJobs(now = this.now()) {
+    const items = []
+    for (const job of this.state.jobs.values()) {
+      if (job.lateAfterTimeout === true) continue
+      if (job.state !== 'running' && job.state !== 'stalled' && job.state !== 'timeout') continue
+      const startedAt = Number(job.startedAt ?? job.createdAt ?? now)
+      const runtime = this.jobRuntime?.inspect?.(job.id) ?? null
+      const lastActivityAt = runtime?.lastActivityAt ?? null
+      items.push({
+        id: job.id,
+        label: job.label ?? job.id,
+        branchId: job.branchId ?? null,
+        state: job.state,
+        startedAt,
+        elapsedSec: Math.max(0, Math.floor((now - startedAt) / 1000)),
+        overdueAt: job.overdueAt ?? null,
+        overdueSec: job.overdueAt === null || job.overdueAt === undefined
+          ? 0
+          : Math.max(0, Math.floor((now - job.overdueAt) / 1000)),
+        lastActivityAt,
+        lastActivitySecondsAgo: lastActivityAt === null
+          ? null
+          : Math.max(0, Math.floor((now - lastActivityAt) / 1000)),
+        lastFile: runtime?.lastFile ?? null,
+        lastLogLine: runtime?.lastLogLine ?? null,
+        stopAvailable: typeof this.jobRuntime?.cancel === 'function',
+        lateAfterTimeout: false,
+      })
+    }
+    const rank = { stalled: 0, timeout: 1, running: 2 }
+    items.sort((a, b) => (rank[a.state] - rank[b.state]) || (b.startedAt - a.startedAt))
+    return items
+  }
+
+  /** 一次工具调用就能回答「谁在跑、跑了多久、能不能停」。 */
+  jobReport(now = this.now()) {
+    const items = this.liveJobs(now)
+    return {
+      live: items.length,
+      running: items.filter((job) => job.state === 'running').length,
+      stalled: items.filter((job) => job.state === 'stalled').length,
+      overdue: items.filter((job) => job.overdueAt !== null && job.overdueAt !== undefined).length,
+      timeoutPending: items.filter((job) => job.state === 'timeout').length,
+      stopAvailable: typeof this.jobRuntime?.cancel === 'function',
+      items: items.slice(0, 5),
+    }
+  }
+
+  jobTail(jobId, lines = 20) {
+    if (typeof jobId !== 'string' || jobId === '') throw new Error('tail 需要 jobId')
+    if (typeof this.jobRuntime?.tail !== 'function') throw new Error('当前宿主不支持读取作业输出')
+    const count = Math.max(1, Math.min(200, Number(lines) || 20))
+    return this.jobRuntime.tail(jobId, count)
+  }
+
+  async cancelJob(jobId, reason = null) {
+    if (typeof jobId !== 'string' || jobId === '') throw new Error('cancel 需要 jobId')
+    const job = this.state.jobs.get(jobId)
+    if (job === undefined) throw new Error(`没有这个作业：${jobId}`)
+    if (job.state !== 'running' && job.state !== 'stalled' && job.state !== 'timeout') {
+      throw new Error(`作业 ${jobId} 已经结束（${job.state}），不需要取消`)
+    }
+    if (typeof this.jobRuntime?.cancel !== 'function') {
+      throw new Error('当前宿主不支持取消：缺少子会话控制句柄')
+    }
+    const receipt = await this.jobRuntime.cancel(jobId, { reason })
+    await this.recordAction({
+      action: '取消作业',
+      target: `O-${jobId}`,
+      result: reason === null || reason === undefined ? '按请求停住' : String(reason).slice(0, 120),
+      refs: [jobId],
+    }).catch(() => undefined)
+    return receipt
+  }
+
+  /** 晚到结果收尾：同开环上还没回答的超时问句显式标 superseded（不静默消失）。 */
+  async supersedeLoopInbox(loopId, by = 'late-result') {
+    if (typeof loopId !== 'string' || loopId === '') return 0
+    let count = 0
+    for (const item of this.state.inbox.values()) {
+      if (item.loopId !== loopId || item.status !== 'unread') continue
+      await this.enqueue(() => appendRecord(this.store, 'inbox', { op: 'supersede', itemId: item.id, by, at: this.now() }))
+      count += 1
+    }
+    return count
+  }
+
+  /** L3 的在途作业行：独立预算、最多两行，排在简报预算之前。 */
+  l3JobLines(now = this.now()) {
+    const out = []
+    let used = 0
+    for (const job of this.liveJobs(now)) {
+      if (job.state === 'running' && job.elapsedSec < 60) continue
+      const minutes = Math.max(1, Math.round(job.elapsedSec / 60))
+      const label = this.shortLabel(job.label, 18)
+      const stop = job.stopAvailable ? '；可取消' : '；无停止入口'
+      const activity = job.lastActivitySecondsAgo === null
+        ? ''
+        : `；最后动静 ${Math.max(0, Math.round(job.lastActivitySecondsAgo / 60))} 分钟前`
+      let line
+      if (job.state === 'stalled') {
+        const idle = Math.max(1, Math.round((job.lastActivitySecondsAgo ?? 0) / 60))
+        line = `[作业] ${job.id}「${label}」${idle} 分钟没新动静，仍在跑${stop}`
+      } else if (job.state === 'timeout') {
+        line = `[作业] ${job.id}「${label}」已超硬预算（${minutes} 分钟），结果可能晚到${stop}`
+      } else if (job.overdueSec > 0) {
+        line = `[作业] ${job.id}「${label}」已跑 ${minutes} 分钟（超预算 ${Math.max(1, Math.round(job.overdueSec / 60))} 分钟）${activity}${stop}`
+      } else {
+        line = `[作业] ${job.id}「${label}」已跑 ${minutes} 分钟${activity}${stop}`
+      }
+      if (line.length > 120) line = `${line.slice(0, 119)}…`
+      if (out.length >= 2) break
+      if (used > 0 && used + line.length > L3_JOB_CHARS) break
+      out.push(line)
+      used += line.length
+    }
+    return out
+  }
+
+  /** 缓存键：作业状态/分钟桶变化时，已跑时长才会从回合结束的旧值更新。 */
+  l3JobsBucket(now = this.now()) {
+    return this.liveJobs(now)
+      .map((job) => `${job.id}:${job.state}:${Math.floor(job.elapsedSec / 60)}:${Math.floor(job.overdueSec / 60)}`)
+      .join('|')
+  }
+
+  /** 简报 progress 取样：跳过招呼语与纯标记行，取一个有信息量的段落首行。 */
+  briefSampleLine(text) {
+    for (const paragraph of String(text ?? '').split(/\n{2,}/u)) {
+      for (const rawLine of paragraph.split('\n')) {
+        const line = rawLine.trim()
+        if (line === '') continue
+        if (/^[^\p{L}\p{N}]*Ciallo[^\p{L}\p{N}]*$/iu.test(line)) continue
+        if (/^[-*#>`\s]+$/u.test(line)) continue
+        const cleaned = line.replace(/^[-*#>`\s]+/u, '').trim()
+        if (cleaned !== '') return cleaned.slice(0, 80)
+      }
+    }
+    return ''
+  }
+
+  /**
    * 投递一条 note。kind=preview 时同时进收件箱；同一开环只保留一条待读，
    * 后来的把前一条标 superseded（SPEC §3.3）。
    */
@@ -1050,13 +1210,20 @@ export class Engine {
 
   briefingMaterials() {
     const loops = this.listLoops()
-    const running = [...this.state.jobs.values()].filter((job) => job.state === 'running' || job.state === 'timeout')
+    const running = this.liveJobs()
     return {
       activeLoops: loops
         .filter((loop) => loop.status === 'active')
         .map((loop) => ({ id: loop.id, text: loop.text, closureCondition: loop.closureCondition })),
       dormant: loops.filter((loop) => loop.status === 'dormant').length,
-      running: running.map((job) => ({ id: job.id, label: job.label, state: job.state })),
+      running: running.map((job) => ({
+        id: job.id,
+        label: job.label,
+        state: job.state,
+        elapsedSec: job.elapsedSec,
+        lastActivitySecondsAgo: job.lastActivitySecondsAgo,
+        stopAvailable: job.stopAvailable,
+      })),
       drafts: this.listDrafts().map((draft) => ({ id: draft.id, title: draft.title, conf: draft.conf })),
       inboxPending: this.inboxView({ all: true }).previews.length,
     }
@@ -1190,7 +1357,19 @@ export class Engine {
           question: entry.item.question,
         })),
       },
-      jobs: { running: running.length, items: running.slice(0, 5).map((job) => ({ id: job.id, label: job.label })) },
+      jobs: (() => {
+        const live = this.liveJobs()
+        return {
+          running: live.filter((job) => job.state === 'running').length,
+          live: live.length,
+          items: live.slice(0, 5).map((job) => ({
+            id: job.id,
+            label: job.label,
+            state: job.state,
+            elapsedSec: job.elapsedSec,
+          })),
+        }
+      })(),
       letter: (() => {
         const briefing = this.latestBriefing()
         if (briefing === null) return null
@@ -1809,7 +1988,7 @@ export class Engine {
     const assistants = this.state.observations.filter((entry) => entry.kind === 'assistant' && entry.day === day)
     const progress = assistants
       .slice(-3)
-      .map((entry) => String(entry.text ?? '').split('\n')[0].slice(0, 80))
+      .map((entry) => this.briefSampleLine(entry.text))
       .filter((line) => line !== '')
       .join(' / ')
     const loopLines = this.listLoops()
@@ -1818,7 +1997,11 @@ export class Engine {
       .map((loop) => `${loop.id} ${loop.text}`)
       .join('；')
     const running = [...this.state.jobs.values()]
-      .filter((job) => job.state === 'running')
+      .filter((job) => {
+        if (job.state !== 'running' && job.state !== 'stalled' && job.state !== 'timeout') return false
+        const startedDay = Number.isFinite(job.startedAt) ? dayOf(job.startedAt) : null
+        return startedDay === null || startedDay <= day
+      })
       .map((job) => `${job.id} ${job.label}`)
       .join('；')
     const drafts = this.listDrafts()
@@ -2644,6 +2827,7 @@ export class Engine {
       },
       inbox: { pending: view.previews.length + view.hiddenCount, byTier: view.byTier },
       notes: this.state.notes.length,
+      jobs: this.jobReport(),
       // 余量信号：只报可观测的字数/条数；缓存命中未由宿主暴露，明确标 null，不拿字节数冒充。
       context: (() => {
         const headChars = String(this.state.inkHead ?? '').length
@@ -2723,7 +2907,7 @@ export class Engine {
     const briefing = this.latestBriefing()
 
     if (hardBreak !== undefined) {
-      lines.push(`[历史] 上次停在第 ${hardBreak.day} 天，没有收工简报`)
+      lines.push(`[历史] 上次停在 ${dayLabel(hardBreak.day)}，没有收工简报`)
       const materials = [...this.state.briefings]
         .reverse()
         .find((record) => record.kind === 'auto-materials' && record.day === hardBreak.day)
@@ -2734,7 +2918,7 @@ export class Engine {
       const handoff = [briefing.progress, briefing.next ? `下步：${briefing.next}` : '']
         .filter((part) => part !== '')
         .join('；')
-      lines.push(`[历史] 交接简报（${briefing.day}）：${this.shortLabel(handoff || '（简报没有留下下一句）', 90)}`)
+      lines.push(`[历史] 交接简报（${dayLabel(briefing.day)}）：${this.shortLabel(handoff || '（简报没有留下下一句）', 90)}`)
       const updates = this.state.briefings.filter(
         (record) => record.kind === 'overnight' && record.afterBriefingAt === briefing.at,
       )
@@ -2744,7 +2928,16 @@ export class Engine {
     } else {
       const lastObserved = this.state.observations[this.state.observations.length - 1]
       const lastDay = lastObserved !== undefined && Number.isFinite(lastObserved.day) ? lastObserved.day : today
-      if (today - lastDay >= 1) lines.push(`[历史] 上次对话停在第 ${lastDay} 天，没有收工简报`)
+      if (today - lastDay >= 1) {
+        lines.push(`[历史] 上次对话停在 ${dayLabel(lastDay)}，没有收工简报`)
+        // 没有 hard-break 记录时也要把盘外素材带出来，不能让它变成死记录。
+        const materials = [...this.state.briefings]
+          .reverse()
+          .find((record) => record.kind === 'auto-materials' && record.day === lastDay)
+        if (materials !== undefined && materials.progress) {
+          lines.push(`[历史] 盘外素材：${this.shortLabel(materials.progress, 40)}`)
+        }
+      }
     }
 
     const opening = hardBreak !== undefined || (briefing !== null && briefing.day < today)
@@ -2800,6 +2993,9 @@ export class Engine {
     if (decisionView.hiddenCount > 0) {
       lines.push(`[需你决定] …还有 ${decisionView.hiddenCount} 条未展开；ink_inbox list`)
     }
+
+    // 在途作业：独立 180 字预算，不被后面的简报预算挤掉；最多两行。
+    for (const line of this.l3JobLines()) lines.push(line)
 
     // 先看可接回对话的结果，再看动作与分支状态。Mind 可以决定何时打开或缓读。
     let briefChars = 0
@@ -2875,6 +3071,7 @@ export class Engine {
           claim: entry.item.claim,
           question: entry.item.question,
         })),
+        jobs: this.liveJobs().slice(0, 5),
       },
     }
   }
@@ -2887,6 +3084,7 @@ export class Engine {
       version: this.state.l3Version ?? 0,
       day: dayOf(this.now()),
       idleBucket: this.idleSignal()?.bucket ?? null,
+      jobsBucket: this.l3JobsBucket(),
     }
     return this.l3Prepared
   }
@@ -2896,16 +3094,18 @@ export class Engine {
     const version = this.state.l3Version ?? 0
     const day = dayOf(this.now())
     const idleBucket = this.idleSignal()?.bucket ?? null
+    const jobsBucket = this.l3JobsBucket()
     if (
       this.l3Prepared !== null &&
       this.l3Prepared.version === version &&
       this.l3Prepared.day === day &&
-      (this.l3Prepared.idleBucket ?? null) === idleBucket
+      (this.l3Prepared.idleBucket ?? null) === idleBucket &&
+      (this.l3Prepared.jobsBucket ?? null) === jobsBucket
     ) {
       return this.l3Prepared
     }
     const fresh = this.renderL3()
-    this.l3Prepared = { ...fresh, version, day, idleBucket: this.idleSignal()?.bucket ?? null }
+    this.l3Prepared = { ...fresh, version, day, idleBucket: this.idleSignal()?.bucket ?? null, jobsBucket }
     return this.l3Prepared
   }
 

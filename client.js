@@ -2855,18 +2855,19 @@ window.__ModuleLoader__.load({
 
 
     // 官方插件管理页只声明 plugins.bundle.config 一个配置 slot；MiOpIIk 的
-    // 介绍与配置都收在这一个 slot 里：上面一句话介绍，下面 4 个真实生效的控件。
+    // 介绍与配置都收在这一个 slot 里：上面一句话介绍，下面 5 个真实生效的控件。
     // 控件数据来自 DSH settings 服务（configForms.get('miopiik-dsh')），保存走
     // mutate → Host 落盘 profile patch 层 → volatile 引用原位更新，免重启生效。
     const MIO_PLUGIN_ENTRY = 'miopiik-dsh'
 
-    // 4 个实时生效的配置项；键与 host/config-defaults.js 的 VOLATILE_KEYS 一致，
+    // 5 个实时生效的配置项；键与 host/config-defaults.js 的 VOLATILE_KEYS 一致，
     // test/settings.test.js 会校验两边不漂移。
     const MIO_FIELDS = [
       ['conversationCompile', '回合结束静默提炼结论与未结事项', 'checkbox'],
       ['operatorModel', 'Operator 派发模型（provider/model；留空跟随会话）', 'text'],
       ['activeLoopCap', '活跃未结事项上限', 'number'],
-      ['operatorTimeoutMs', 'Operator 任务超时阈值（毫秒）', 'number'],
+      ['operatorTimeoutMs', 'Operator 软预算（毫秒；只提醒不打断）', 'number'],
+      ['operatorHardTimeoutMs', 'Operator 硬预算（毫秒；到点才阻塞上报并建议取消）', 'number'],
     ]
 
     const MIO_INTRO =
@@ -2992,7 +2993,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    // 插件页一个面说完：上面一句话介绍（是什么），下面 4 个真实控件（改了就生效）。
+    // 插件页一个面说完：上面一句话介绍（是什么），下面 5 个真实控件（改了就生效）。
     // hook 次数不随 form 在场与否变化：无服务时挂空订阅，读取保持稳定。
     const MIO_NULL_SUBSCRIBE = () => () => {}
     const MIO_NULL_SNAPSHOT = () => null

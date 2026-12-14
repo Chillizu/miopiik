@@ -34,6 +34,8 @@ export const inject = ['tools']
 export function apply(ctx, config) {
   const stateRoot = String(config?.stateRoot ?? DEFAULTS.stateRoot)
   const engines = new Map()
+  // 子会话控制句柄：createOperator 建好后填入；Engine 通过它读 tail/最近文件/取消。
+  const jobRuntime = { inspect: null, tail: null, cancel: null }
   const idleTimers = new Map()
   const trialBusy = new Set()
 
@@ -117,6 +119,7 @@ export function apply(ctx, config) {
         const engine = new Engine({
           store, sessionId, config, ctx, warn,
           modelHint: () => agent.model?.current?.(),
+          jobRuntime,
         })
         engines.set(sessionId, engine)
         // Ink 明确判 try 后（compile 异步完成）再触发一次；宿主会复核证据与防过期。
@@ -242,6 +245,10 @@ export function apply(ctx, config) {
   })
 
   const operator = createOperator({ ctx, engines, config, warn, services })
+  // 把 Operator 的运行时控制面接给 Engine（只读视图 / tail / 取消）。
+  jobRuntime.inspect = (jobId) => operator.runtime?.(jobId) ?? null
+  jobRuntime.tail = (jobId, lines) => operator.tail?.(jobId, lines) ?? []
+  jobRuntime.cancel = (jobId, options) => operator.cancel(jobId, options)
   registerTools(ctx, engines, operator, services)
   registerPrompt(ctx, engines)
 }

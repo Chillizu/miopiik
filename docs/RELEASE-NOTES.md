@@ -1,5 +1,17 @@
 # MiOpIIk Agent 发布说明
 
+## miopiik-dsh 0.3.3
+
+把后台从「只能派发」补到「可观测、可止血」。基于首个真实项目会话（18 小时、18 次派发、11 次超时误报）的账本取证：
+
+- **作业可见面**：新增 `ink_jobs`（`list` / `tail` / `cancel`）；`ink_status` 增加 `jobs` 字段；L3 增加最多两行 `[作业]`（已跑时长、最后动静、能否停止），独立 180 字预算，不被简报预算挤掉。
+- **取消**：`ink_jobs cancel` 走宿主 `activation.dispose()`，终态记 `canceled`，任务卡收口；不自动关开环，也不替用户决定回滚。
+- **超时两级**：`operatorTimeoutMs`（默认 20 分钟）变成软预算，只记 `overdueAt` 与流水，不再投「超时未回」；新增 `operatorHardTimeoutMs`（默认 40 分钟，YAML 可配）才投阻塞问句并给出取消建议。超时后晚到的结果标 `lateAfterTimeout`，同开环的超时问句显式标 `supersededBy: late-result`。
+- **可见层说真话**：跨夜常驻时补写 `hard-break`，L3 能带出盘外素材；简报 `progress` 跳过招呼语取有信息量的段落；L3 天号改为 `MM-DD`。
+- **章程**：新增改动分级（旋钮级改动自己改，不派 Operator）、派发前查重与写范围声明、禁止无 jobs 证据断言后台空闲、长跑默认静默、多 job 并行先列分工等规则。
+
+验证：`npm test` 全绿；`npm run check`、`npm run build:check`、`npm run icon:check`。
+
 ## miopiik-dsh 0.3.2
 
 适配 DSH 0.3.0-rc.1 的宿主服务面调整，并在 0.2.2-rc.1 与 0.3.0-rc.1 上实机验证。DSH 0.3.0-rc.1 为验证基线。Agent 不依赖 `miopiik-iui`。

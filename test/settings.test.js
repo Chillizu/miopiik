@@ -59,7 +59,7 @@ function clientFields() {
   return entries
 }
 
-test('4 个 volatile 字段与 host 默认值一一对应，不漂移', () => {
+test('5 个 volatile 字段与 host 默认值一一对应，不漂移', () => {
   for (const [key, , , fallback] of VOLATILE_DOCS) {
     assert.ok(key in DEFAULTS, `volatile ${key} 不在 DEFAULTS 里`)
     assert.deepEqual(fallback, DEFAULTS[key], `${key} 的默认值两边不一致`)
@@ -88,7 +88,7 @@ test('Config 的 DSH Settings 结构：uid/type/meta/dict/toJSON()', () => {
   }
 })
 
-test('Cordis Standard Schema：validate 把 4 个字段包成 volatile 引用（含写入符号与 get）', () => {
+test('Cordis Standard Schema：validate 把 5 个字段包成 volatile 引用（含写入符号与 get）', () => {
   const result = Config['~standard'].validate({})
   assert.equal(result.issues, undefined)
   assert.equal(Config['~standard'].version, 1)
@@ -136,7 +136,7 @@ test('校验失败按 standard-schema 回报 issues（Host 写入被拒而非静
   assert.ok(Array.isArray(badObject.issues))
 })
 
-test('new Schemastery(Config.toJSON()) 可无损还原 4 个 volatile 字段', { skip: schemastery === null }, () => {
+test('new Schemastery(Config.toJSON()) 可无损还原 5 个 volatile 字段', { skip: schemastery === null }, () => {
   const Schema = schemastery.default
   const restored = new Schema(Config.toJSON())
   assert.equal(restored.type, 'object')
@@ -153,6 +153,7 @@ test('new Schemastery(Config.toJSON()) 可无损还原 4 个 volatile 字段', {
     operatorModel: 'opencode-go/glm-5.3',
     activeLoopCap: 5,
     operatorTimeoutMs: 300000,
+    operatorHardTimeoutMs: 2400000,
   })
   assert.equal(out.issues, undefined)
   for (const key of VOLATILE_KEYS) {
@@ -162,13 +163,14 @@ test('new Schemastery(Config.toJSON()) 可无损还原 4 个 volatile 字段', {
   assert.equal(out.value.operatorModel.get(), 'opencode-go/glm-5.3')
   assert.equal(out.value.activeLoopCap.get(), 5)
   assert.equal(out.value.operatorTimeoutMs.get(), 300000)
-  // 双向往返：还原后的 schema 再序列化仍保持 4 个 volatile 字段。
+  assert.equal(out.value.operatorHardTimeoutMs.get(), 2400000)
+  // 双向往返：还原后的 schema 再序列化仍保持 5 个 volatile 字段。
   const again = new Schema(restored.toJSON())
   assert.deepEqual(Object.keys(again.dict), [...VOLATILE_KEYS])
   assert.equal(again.dict.operatorModel.meta.volatile, true)
 })
 
-test('客户端 4 个控件与 host 的 VOLATILE_KEYS 不漂移，控件类型对应', () => {
+test('客户端 5 个控件与 host 的 VOLATILE_KEYS 不漂移，控件类型对应', () => {
   const fields = clientFields()
   assert.deepEqual(
     fields.map(([key]) => key),
@@ -180,6 +182,7 @@ test('客户端 4 个控件与 host 的 VOLATILE_KEYS 不漂移，控件类型�
   assert.equal(kinds.operatorModel, 'text')
   assert.equal(kinds.activeLoopCap, 'number')
   assert.equal(kinds.operatorTimeoutMs, 'number')
+  assert.equal(kinds.operatorHardTimeoutMs, 'number')
   for (const [key, label] of fields) {
     const doc = VOLATILE_DOCS.find((entry) => entry[0] === key)
     assert.ok(doc !== undefined, `${key} 缺 host 说明`)

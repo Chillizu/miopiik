@@ -166,7 +166,10 @@ export function applyRecord(state, log, record) {
       else if (record.op === 'star') item.status = 'starred'
       else if (record.op === 'unstar') item.status = 'unread'
       else if (record.op === 'defer') item.status = 'deferred'
-      else if (record.op === 'supersede') item.status = 'superseded'
+      else if (record.op === 'supersede') {
+        item.status = 'superseded'
+        item.supersededBy = record.by ?? null
+      }
       return
     }
     case 'jobs': {

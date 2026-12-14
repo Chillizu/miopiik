@@ -4,7 +4,7 @@
  * 三件事：
  *  1. DEFAULTS —— 全部内置默认值（host 侧 `?? DEFAULTS.key` 回退）；
  *  2. Config —— 手写的零依赖 schema，同时满足两套协议：
- *     - Cordis Standard Schema：`~standard.validate(config)` 把 4 个 volatile
+ *     - Cordis Standard Schema：`~standard.validate(config)` 把 5 个 volatile
  *       字段解析成 cosmokit volatile 引用（`get()` + `Symbol.for('cosmokit.volatile.write')`），
  *       DSH 改 cordis.patch.yml 后由 loader 原位写入引用，插件免重启热生效；
  *     - DSH Settings：`uid/type/meta/dict/toJSON()` 结构与 schemastery 的
@@ -30,6 +30,8 @@ export const DEFAULTS = Object.freeze({
   inkTailLimit: 24,
   inkHeadMaxChars: 2000,
   operatorTimeoutMs: 20 * 60 * 1000,
+  // 硬超时：软超时只记账（overdueAt），过了硬预算才升级成阻塞预览。
+  operatorHardTimeoutMs: 40 * 60 * 1000,
   operatorStallMs: 6 * 60 * 1000,
   inkModel: null,
   operatorModel: null,
@@ -39,12 +41,13 @@ export const DEFAULTS = Object.freeze({
   proactiveIdleMs: 30 * 60 * 1000,
 })
 
-/** 设置页暴露的 4 个实时生效字段（DSH settings 服务按 volatile 自动识别）。 */
+/** 设置页暴露的 5 个实时生效字段（DSH settings 服务按 volatile 自动识别）。 */
 export const VOLATILE_KEYS = Object.freeze([
   'conversationCompile',
   'operatorModel',
   'activeLoopCap',
   'operatorTimeoutMs',
+  'operatorHardTimeoutMs',
 ])
 
 /** volatile 字段的一句话说明（host 的 Config 与 client 的控件共用，防漂移由测试保证）。 */
@@ -52,7 +55,8 @@ export const VOLATILE_DOCS = Object.freeze([
   ['conversationCompile', '回合结束静默提炼结论与未结事项', 'boolean', true],
   ['operatorModel', 'Operator 派发模型（provider/model；留空跟随会话）', 'string', null],
   ['activeLoopCap', '活跃未结事项上限', 'number', DEFAULTS.activeLoopCap],
-  ['operatorTimeoutMs', 'Operator 任务超时阈值（毫秒）', 'number', DEFAULTS.operatorTimeoutMs],
+  ['operatorTimeoutMs', 'Operator 软预算（毫秒；只提醒不打断）', 'number', DEFAULTS.operatorTimeoutMs],
+  ['operatorHardTimeoutMs', 'Operator 硬预算（毫秒；到点才阻塞上报并建议取消）', 'number', DEFAULTS.operatorHardTimeoutMs],
 ])
 
 /** cosmokit isVolatile 的同款判定：对象 + 挂着写入符号即引用。 */
@@ -178,7 +182,7 @@ function metaOf(schema) {
   return schema.meta ?? {}
 }
 
-/** 4 个实时生效字段的叶子 schema（volatile: true 与默认值都在 meta 里，随 toJSON 序列化）。 */
+/** 5 个实时生效字段的叶子 schema（volatile: true 与默认值都在 meta 里，随 toJSON 序列化）。 */
 function volatileLeaf([key, , type, fallback]) {
   return makeSchema({
     type,

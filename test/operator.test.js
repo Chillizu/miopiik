@@ -77,9 +77,13 @@ test('resolveOperatorModel：支持 provider/model 简写、显式 provider+mode
   assert.equal(resolveOperatorModel({}), null)
 })
 
-function makeMockHarness({ stallMs = 60, timeoutMs = 5000, config = {}, services = {}, failStart = null } = {}) {
+function makeMockHarness({ stallMs = 60, timeoutMs = 5000, hardTimeoutMs, config = {}, services = {}, failStart = null } = {}) {
   const listeners = new Map()
   const activations = []
+  const actions = []
+  const drafts = []
+  const disposed = []
+  const superseded = []
   let resolveActivation
   const resultPromise = new Promise((resolve) => {
     resolveActivation = resolve
@@ -105,6 +109,11 @@ function makeMockHarness({ stallMs = 60, timeoutMs = 5000, config = {}, services
             return {
               childId: 'child-session-1',
               result: resultPromise,
+              // 真实宿主里 dispose 会打断子会话并让 result 落定；这里同形模拟。
+              async dispose() {
+                disposed.push('child-session-1')
+                resolveActivation({ stopReason: 'canceled', output: [] })
+              },
             }
           },
         }
@@ -136,8 +145,16 @@ function makeMockHarness({ stallMs = 60, timeoutMs = 5000, config = {}, services
     async deliverNote(note, opts) {
       delivered.push({ note, opts })
     },
-    async addDraft() {},
-    async recordAction() {},
+    async addDraft(entry) {
+      drafts.push(entry)
+    },
+    async recordAction(entry) {
+      actions.push(entry)
+    },
+    async supersedeLoopInbox(loopId, by) {
+      superseded.push([loopId, by])
+      return 0
+    },
     async closeLoop(id, opts = {}) {
       closedLoops.push({ id, ...opts })
     },
@@ -146,12 +163,30 @@ function makeMockHarness({ stallMs = 60, timeoutMs = 5000, config = {}, services
   const operator = createOperator({
     ctx,
     engines: new Map([['parent-session-1', engine]]),
-    config: { operatorStallMs: stallMs, operatorTimeoutMs: timeoutMs, ...config },
+    config: {
+      operatorStallMs: stallMs,
+      operatorTimeoutMs: timeoutMs,
+      ...(hardTimeoutMs === undefined ? {} : { operatorHardTimeoutMs: hardTimeoutMs }),
+      ...config,
+    },
     warn: () => {},
     services,
   })
 
-  return { ctx, engine, operator, activations, jobs, delivered, closedLoops, resolveActivation }
+  return {
+    ctx,
+    engine,
+    operator,
+    activations,
+    jobs,
+    delivered,
+    closedLoops,
+    actions,
+    drafts,
+    disposed,
+    superseded,
+    resolveActivation,
+  }
 }
 
 test('createOperator：传入 model 时向 startActivation 注入 request.agentOptions 并记录 job.model', async () => {
@@ -311,29 +346,21 @@ test('MIO-35：startActivation 失败时 job 记失败且 pending-dispatch 开�
   assert.deepEqual(h.closedLoops, [{ id: 'L-1', reason: 'dispatch:start-failed', by: 'ink' }])
 })
 
-test('MIO-35：超时后状态、备注与提示一致；没有停止入口就不提示去停', async () => {
-  const h = makeMockHarness({ stallMs: 60_000, timeoutMs: 40 })
-  await h.operator.start({
-    agent: { session: { id: 'parent-session-1' } },
-    engine: h.engine,
-    input: {
-      goal: '超时任务',
-      deliverables: '无',
-      acceptance: '无',
-      acceptanceSample: '无',
-      boundary: '无',
-      budget: '1 分钟',
-    },
-  })
+test('MIO-35：硬超时后状态、备注与提示一致；文案要告诉 Mind 可以 cancel 停住', async () => {
+  const h = makeMockHarness({ stallMs: 60_000, timeoutMs: 60_000, hardTimeoutMs: 40 })
+  await startWith(h, { goal: '超时任务', ...CONTRACT })
   await new Promise((resolve) => setTimeout(resolve, 80))
   const job = h.jobs.get('J-1')
   assert.equal(job?.state, 'timeout')
   assert.ok(Number.isFinite(job?.endedAt))
-  const note = h.delivered.find((entry) => entry.note?.claim?.includes('超时未回'))?.note
-  assert.ok(note, '超时必须有预览')
-  assert.match(note.question, /换一种做法重试/)
-  assert.match(note.detail, /没有可用的停止入口/)
-  assert.doesNotMatch(note.question, /停掉它/)
+  assert.ok(Number.isFinite(job?.timeoutAt))
+  assert.equal(h.delivered.length, 1)
+  const note = h.delivered[0].note
+  assert.match(note.claim, /超时仍在跑/)
+  assert.match(note.claim, /预算 1 分钟/)
+  assert.match(note.question, /停掉它/)
+  assert.match(note.detail, /ink_jobs cancel J-1/)
+  assert.equal(h.delivered[0].opts?.blocking, true)
   h.resolveActivation({ stopReason: 'completed', output: [] })
 })
 
@@ -354,4 +381,130 @@ test('MIO-67：alpha.4 的非 completed diagnostic 随任务终态落账', async
   assert.equal(job?.state, 'failed')
   assert.equal(job?.stopReason, 'error')
   assert.equal(job?.diagnostic, 'provider 请求失败：502')
+})
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+const CONTRACT = Object.freeze({
+  deliverables: '无',
+  acceptance: '无',
+  acceptanceSample: '无',
+  boundary: '无',
+  budget: '1 分钟',
+})
+
+function startWith(h, input) {
+  return h.operator.start({ agent: { session: { id: 'parent-session-1' } }, engine: h.engine, input })
+}
+
+test('两级超时：软预算只记 overdueAt 与「超预算」动作，不投递、不改状态', async () => {
+  const h = makeMockHarness({ stallMs: 60_000, timeoutMs: 20, hardTimeoutMs: 60_000 })
+  await startWith(h, { goal: '软预算任务', draft: true })
+  await wait(60)
+  const job = h.jobs.get('J-1')
+  assert.equal(job?.state, 'running', '软预算不应该改任务状态')
+  assert.ok(Number.isFinite(job?.overdueAt), '软预算要记 overdueAt')
+  assert.equal(h.delivered.length, 0, '软预算不打扰用户：一条 note 都不投')
+  assert.ok(h.actions.some((entry) => entry.action === '超预算'), '软预算要在动作账本留痕')
+  h.resolveActivation({ stopReason: 'completed', output: [] })
+  // 注：软/硬预算值不写进 job 记录——账本形状保持与 0.3.2 逐字节一致（dispatch-facts 有守卫）。
+})
+
+test('硬超时才投阻塞预览，文案写明可用 ink_jobs cancel 停住', async () => {
+  const h = makeMockHarness({ stallMs: 60_000, timeoutMs: 60_000, hardTimeoutMs: 20 })
+  await startWith(h, { goal: '硬超时任务', draft: true })
+  await wait(60)
+  const job = h.jobs.get('J-1')
+  assert.equal(job?.state, 'timeout')
+  assert.ok(Number.isFinite(job?.timeoutAt), '硬超时要记 timeoutAt，settle 时据此判晚到')
+  assert.equal(h.delivered.length, 1)
+  const note = h.delivered[0].note
+  assert.equal(note.kind, 'preview')
+  assert.match(note.claim, /超时仍在跑/)
+  assert.match(note.question, /停掉它/)
+  assert.match(note.detail, /ink_jobs cancel/)
+  assert.equal(h.delivered[0].opts?.blocking, true, '硬超时必须阻塞上报')
+  h.resolveActivation({ stopReason: 'completed', output: [] })
+})
+
+test('cancel：停住子会话、落 canceled、只投非阻塞预览，跳过编译与草稿', async () => {
+  const h = makeMockHarness({ stallMs: 60_000, timeoutMs: 60_000, hardTimeoutMs: 60_000 })
+  await startWith(h, { goal: '要取消的任务', draft: true })
+  const receipt = await h.operator.cancel('J-1', { reason: '用户要求停' })
+  assert.equal(receipt.canceled, true)
+  assert.equal(receipt.disposed, true)
+  assert.deepEqual(h.disposed, ['child-session-1'], 'cancel 必须释放子会话')
+  await wait(20)
+  const job = h.jobs.get('J-1')
+  assert.equal(job?.state, 'canceled')
+  assert.equal(job?.cancelRequested, true)
+  assert.equal(h.delivered.length, 1)
+  assert.equal(h.delivered[0].note.kind, 'preview')
+  assert.match(h.delivered[0].note.claim, /已停住/)
+  assert.notEqual(h.delivered[0].opts?.blocking, true, '取消是知会，不是新的待决问题')
+  assert.equal(h.drafts.length, 0, '取消不写草稿')
+  assert.ok(h.actions.some((entry) => entry.action === '取消'))
+  assert.equal(
+    h.actions.some((entry) => entry.action === '完成' || entry.action === '失败'),
+    false,
+    '取消分支不能走编译/完成路径',
+  )
+})
+
+test('tail/runtime：抓 tool/call 与 tool/result、助手消息首行，环形缓冲 40 行/最近文件', async () => {
+  const h = makeMockHarness({ stallMs: 60_000, timeoutMs: 60_000, hardTimeoutMs: 60_000 })
+  await startWith(h, { goal: '看输出', draft: true })
+  const child = { id: 'child-session-1' }
+  h.ctx.emit('session/event', child, {
+    type: 'tool/call',
+    data: { name: 'write', arguments: JSON.stringify({ file_path: 'src/a.js' }) },
+  })
+  h.ctx.emit('session/event', child, {
+    type: 'tool/result',
+    data: { message: { content: [{ type: 'text', text: '写入成功\n第二行' }], source: { toolName: 'write' } } },
+  })
+  h.ctx.emit('session/event', child, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: '结果：改了 a.js\n补充说明' }] } },
+  })
+  const runtime = h.operator.runtime('J-1')
+  assert.equal(runtime.jobId, 'J-1')
+  assert.equal(runtime.childId, 'child-session-1')
+  assert.ok(Number.isFinite(runtime.lastActivityAt))
+  assert.equal(runtime.lastLogLine, '结果：改了 a.js', '进度行只取首行')
+  assert.equal(runtime.lastFile, 'src/a.js')
+  assert.deepEqual(runtime.tail.slice(0, 3), ['write src/a.js', '写入成功', '结果：改了 a.js'])
+  assert.deepEqual(h.operator.tail('J-1', 2), ['写入成功', '结果：改了 a.js'])
+  assert.deepEqual(h.operator.tail('J-404'), [])
+  for (let index = 0; index < 45; index += 1) {
+    h.ctx.emit('session/event', child, {
+      type: 'tool/call',
+      data: { name: 'read', arguments: { path: `f${index}.js` } },
+    })
+  }
+  assert.equal(h.operator.runtime('J-1').tail.length, 40, '环形缓冲最多 40 行')
+  h.ctx.emit('session/event', child, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'x'.repeat(500) }] } },
+  })
+  assert.equal(h.operator.runtime('J-1').lastLogLine.length, 200, '单行最多 200 字')
+  h.resolveActivation({ stopReason: 'completed', output: [] })
+})
+
+test('晚到结果：超时后返回的结果补 lateAfterTimeout、收口旧问句并记「晚到」', async () => {
+  const h = makeMockHarness({ stallMs: 60_000, timeoutMs: 60_000, hardTimeoutMs: 20 })
+  await startWith(h, { goal: '晚到任务', ...CONTRACT })
+  await wait(60)
+  assert.equal(h.jobs.get('J-1')?.state, 'timeout')
+  h.resolveActivation({ stopReason: 'completed', output: [{ type: 'text', text: '晚到的产出' }] })
+  await wait(30)
+  const job = h.jobs.get('J-1')
+  assert.equal(job?.state, 'done')
+  assert.equal(job?.lateAfterTimeout, true)
+  assert.ok(h.actions.some((entry) => entry.action === '晚到'), '晚到要单独留痕')
+  assert.deepEqual(h.superseded, [['L-1', 'late-result']], '超时问句要显式标 superseded')
+  assert.equal(h.delivered.length, 2, '阻塞超时预览 + 晚到结果预览')
+  assert.notEqual(h.delivered[1].opts?.blocking, true, '晚到结果是预览，不再阻塞')
 })

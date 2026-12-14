@@ -58,6 +58,33 @@ export function registerTools(ctx, engines, operator, services = {}) {
 
   ctx.tools.register(
     tool({
+      name: 'ink_jobs',
+      description:
+        'Background jobs: list what is actually running (state, elapsed, last activity, last file, whether it can be stopped), read the tail of one job\'s recent output, or stop one. Use list before claiming "nothing is running"; stop only when the direction is clearly wrong or the user asked to stop.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['list', 'tail', 'cancel'] },
+          id: { type: 'string', description: 'Job id such as J-14.' },
+          lines: { type: 'number', description: 'For tail: how many recent lines (default 20, max 200).' },
+          reason: { type: 'string', description: 'For stop: why it is being stopped (kept in the ledger).' },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      async execute(args, exec) {
+        const engine = engineFor(exec)
+        if (args.action === 'list') return engine.jobReport()
+        if (typeof args.id !== 'string' || args.id === '') throw new Error(`${args.action} 需要 id`)
+        if (args.action === 'tail') return { id: args.id, lines: engine.jobTail(args.id, args.lines ?? 20) }
+        if (args.action === 'cancel') return engine.cancelJob(args.id, args.reason ?? null)
+        throw new Error(`未知动作：${args.action}`)
+      },
+    }),
+  )
+
+  ctx.tools.register(
+    tool({
       name: 'ink_loops',
       description:
         'The open threads of this conversation: things still hanging between you and the user. Not a todo list — no dates, no owners. You register them as you reply, and only you close them; Ink can only hint that one looks answered. This tool never registers a trial intent: use ink_branch open/intent for that.',

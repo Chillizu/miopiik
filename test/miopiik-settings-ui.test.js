@@ -6,7 +6,7 @@ import { Script, createContext } from 'node:vm'
 const root = new URL('../', import.meta.url)
 const clientPath = new URL('client.js', root)
 
-// 一个面：插件页（plugins.bundle.config）上面一句话介绍、下面 4 个真实控件，
+// 一个面：插件页（plugins.bundle.config）上面一句话介绍、下面 5 个真实控件，
 // 控件经 configForms.get('miopiik-dsh') 实时读写当前生效配置。
 const SLOT_NAMES = ['plugins.bundle.config']
 
@@ -183,6 +183,7 @@ const FIELD_DEFAULTS = {
   operatorModel: null,
   activeLoopCap: 12,
   operatorTimeoutMs: 1200000,
+  operatorHardTimeoutMs: 2400000,
 }
 
 const FIELD_VALUES = {
@@ -190,6 +191,7 @@ const FIELD_VALUES = {
   operatorModel: 'opencode-go/glm-5.3',
   activeLoopCap: 12,
   operatorTimeoutMs: 1200000,
+  operatorHardTimeoutMs: 2400000,
 }
 
 const inputOf = (nodes, key) => nodes.find((node) => node.props?.['data-miopiik-input'] === key)
@@ -233,7 +235,7 @@ test('插件页上半部分只有一句话介绍，不再有架构长文与组�
   assert.equal(nodes.filter((node) => node.type === 'p' && node.props?.style?.fontSize === 14).length, 1, '介绍区只应有一个段落')
 })
 
-test('插件页下半部分是 4 个真实控件：经 configForms 读当前值，保存走 mutate', async () => {
+test('插件页下半部分是 5 个真实控件：经 configForms 读当前值，保存走 mutate', async () => {
   const form = makeFakeForm({
     value: { ...FIELD_VALUES },
     base: {},
@@ -246,9 +248,9 @@ test('插件页下半部分是 4 个真实控件：经 configForms 读当前值�
 
   assert.ok(nodes.some((node) => node.props?.['data-miopiik-configuration'] === '1'), '配置应在插件页下半部分')
 
-  // 恰好 4 个输入控件，类型与键一一对应，初值来自 snapshot.value。
+  // 恰好 5 个输入控件，类型与键一一对应，初值来自 snapshot.value。
   const inputs = nodes.filter((node) => node.type === 'input')
-  assert.equal(inputs.length, 4, '只应有 4 个控件')
+  assert.equal(inputs.length, 5, '只应有 5 个控件')
   assert.deepEqual(
     inputs.map((node) => node.props['data-miopiak-input'] ?? node.props['data-miopiik-input']).sort(),
     [...Object.keys(FIELD_DEFAULTS)].sort(),
@@ -261,6 +263,8 @@ test('插件页下半部分是 4 个真实控件：经 configForms 读当前值�
   assert.equal(inputOf(nodes, 'activeLoopCap').props.value, '12')
   assert.equal(inputOf(nodes, 'operatorTimeoutMs').props.type, 'number')
   assert.equal(inputOf(nodes, 'operatorTimeoutMs').props.value, '1200000')
+  assert.equal(inputOf(nodes, 'operatorHardTimeoutMs').props.type, 'number')
+  assert.equal(inputOf(nodes, 'operatorHardTimeoutMs').props.value, '2400000')
 
   // 覆盖标记与逐字段恢复默认按钮只出现在 user 层覆盖过的字段上。
   assert.deepEqual(

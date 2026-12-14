@@ -21,6 +21,68 @@ import { activationSpec, readSubagentModelSelection, subagentProviderName } from
  */
 const READ_ONLY_ALLOW = Object.freeze(['read'])
 
+// 子会话输出的环形缓冲：只留最近 40 行 / 20 个文件，单行最多 200 字。
+const TAIL_LINE_LIMIT = 40
+const TAIL_FILE_LIMIT = 20
+const TAIL_LINE_CHARS = 200
+
+/** 单行裁剪：按码点截断，避免把代理对切半；空白折叠成空格。 */
+function clipTailLine(value) {
+  const text = String(value ?? '').replace(/\s+/gu, ' ').trim()
+  if (text === '') return ''
+  const points = Array.from(text)
+  return points.length > TAIL_LINE_CHARS ? `${points.slice(0, TAIL_LINE_CHARS - 1).join('')}…` : text
+}
+
+/** tool/call 的 arguments 可能是 JSON 字符串，也可能已经是对象。 */
+function toolArguments(value) {
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value)
+      return parsed !== null && typeof parsed === 'object' ? parsed : {}
+    } catch {
+      return {}
+    }
+  }
+  return value !== null && typeof value === 'object' ? value : {}
+}
+
+/** 从工具参数里找被操作的文件路径；找不到就返回 null。 */
+function toolFile(args) {
+  for (const key of ['file_path', 'filePath', 'path', 'file', 'notebook_path']) {
+    const value = args?.[key]
+    if (typeof value === 'string' && value.trim() !== '') return value.trim()
+  }
+  return null
+}
+
+/** 内容块里取纯文本（tool/result 与 assistant/message 同形）。 */
+function contentText(content) {
+  if (Array.isArray(content)) {
+    return content
+      .filter((block) => block?.type === 'text')
+      .map((block) => block.text ?? '')
+      .join('\n')
+  }
+  return typeof content === 'string' ? content : ''
+}
+
+/** 首行：进度行只记第一行，剩下的细节留在会话里。 */
+function firstLine(text) {
+  return clipTailLine(String(text ?? '').split('\n')[0] ?? '')
+}
+
+/** 按码点 + 兜底：把毫秒配置读成正数。 */
+function readMillis(value, fallback) {
+  const number = Number(value)
+  return Number.isFinite(number) && number > 0 ? number : fallback
+}
+
+/** 分钟文案：不足一分钟也按 1 分钟说，避免「预算 0 分钟」。 */
+function budgetMinutes(ms) {
+  return Math.max(1, Math.round(ms / 60000))
+}
+
 const startLocks = new WeakMap()
 function withStartLock(engine, task) {
   const previous = startLocks.get(engine) ?? Promise.resolve()
@@ -141,14 +203,68 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
   const running = new Map()
   const childEngines = new Map()
   const childProgress = new Map()
+  // 子会话最近动静（tail/runtime 的数据源）：lines + files 各一个环形缓冲。
+  const progress = new Map()
   const hasSessionEventBus = typeof ctx?.on === 'function'
 
+  const progressFor = (childId) => {
+    let entry = progress.get(childId)
+    if (entry === undefined) {
+      entry = { lines: [], files: [], lastAt: null }
+      progress.set(childId, entry)
+    }
+    return entry
+  }
+
+  const rememberLine = (entry, line) => {
+    const text = clipTailLine(line)
+    if (text === '') return
+    entry.lines.push(text)
+    if (entry.lines.length > TAIL_LINE_LIMIT) entry.lines.splice(0, entry.lines.length - TAIL_LINE_LIMIT)
+  }
+
+  const rememberFile = (entry, file) => {
+    const value = clipTailLine(file)
+    if (value === '') return
+    entry.files.push(value)
+    if (entry.files.length > TAIL_FILE_LIMIT) entry.files.splice(0, entry.files.length - TAIL_FILE_LIMIT)
+  }
+
+  /** 把一条 session/event 折成进度行：只认工具调用/结果、助手消息与回合边界。 */
+  const trackChildEvent = (childId, event) => {
+    const entry = progressFor(childId)
+    entry.lastAt = Date.now()
+    const type = event?.type
+    if (type === 'tool/call') {
+      const data = event.data ?? {}
+      const name = String(data.name ?? data.toolName ?? 'tool')
+      const args = toolArguments(data.arguments)
+      const file = toolFile(args)
+      rememberLine(entry, file === null ? name : `${name} ${file}`)
+      if (file !== null && /write|edit/iu.test(name)) rememberFile(entry, file)
+      return
+    }
+    if (type === 'tool/result') {
+      const name = String(event.data?.message?.source?.toolName ?? event.data?.meta?.name ?? 'tool')
+      const line = firstLine(contentText(event.data?.message?.content))
+      rememberLine(entry, line === '' ? `${name} 已返回` : line)
+      return
+    }
+    if (type === 'assistant/message') {
+      rememberLine(entry, firstLine(contentText(event.data?.message?.content)))
+      return
+    }
+    if (type === 'turn/end') {
+      rememberLine(entry, '回合结束')
+    }
+  }
+
   if (hasSessionEventBus) {
-    ctx.on('session/event', (session) => {
+    ctx.on('session/event', (session, event) => {
       const id = String(session?.id ?? '')
-      if (childProgress.has(id)) {
-        childProgress.set(id, (childProgress.get(id) ?? 0) + 1)
-      }
+      if (!childProgress.has(id)) return
+      childProgress.set(id, (childProgress.get(id) ?? 0) + 1)
+      trackChildEvent(id, event)
     })
   }
 
@@ -239,6 +355,9 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
           acceptanceSample: '观察：……；出处：授权材料第 N 行。',
         }
       : input
+    // 两级超时按派发时刻读数：软预算只记 overdueAt，过了硬预算才升级成阻塞预览。
+    const softTimeoutMs = readMillis(readConfig(config, 'operatorTimeoutMs'), DEFAULTS.operatorTimeoutMs)
+    const hardTimeoutMs = readMillis(readConfig(config, 'operatorHardTimeoutMs'), softTimeoutMs * 2)
     let jobId
     let loop
     await withStartLock(engine, async () => {
@@ -346,6 +465,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     if (branchId !== null) await engine.attachJobToBranch(branchId, jobId)
     childEngines.set(String(activation.childId), engine)
     childProgress.set(String(activation.childId), 0)
+    progress.set(String(activation.childId), { lines: [], files: [], lastAt: null })
 
     // 无进展守夜（SPEC §3.4）：不是「跑太久」，而是「跑着但没动静」。
     // 判据是子会话观测计数有没有新事件（工具结果、回合边界、ink_ask/ink_report 都算），不受父会话闲聊干扰。
@@ -384,7 +504,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
             synthetic,
             `O-${jobId} 看起来卡住了：${Math.round(stallMs / 60000)} 分钟没有新动静`,
             '要不要继续等，或者换一种做法重开？',
-            `最后一次观测在 job ${jobId}；预算：${input.budget}。当前没有停止入口，它仍可能在稍后返回。`,
+            `最后一次观测在 job ${jobId}；预算：${input.budget}。可用 ink_jobs cancel ${jobId} 停住，它也可能稍后自己返回。`,
           ),
           { blocking: true },
         )
@@ -394,12 +514,30 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     }, stallPollMs)
     if (typeof stallTimer.unref === 'function') stallTimer.unref()
 
-    // 每次派发都按当前值读：设置页改完 operatorTimeoutMs 后，新任务即按新阈值守夜。
-    const timeoutMs = Number(readConfig(config, 'operatorTimeoutMs') ?? DEFAULTS.operatorTimeoutMs)
+    // 软预算：只记 overdueAt + 动作笔记，不投递、不改 state。超预算不等于卡住。
+    const softTimer = setTimeout(() => {
+      const job = engine.state.jobs.get(jobId)
+      if (job === undefined || job.state !== 'running') return
+      if (running.get(jobId)?.cancelRequested === true) return
+      engine
+        .updateJob(jobId, { overdueAt: Date.now() })
+        .catch((error) => warn(`超预算记账失败：${error?.message ?? error}`))
+      engine
+        .recordAction({
+          action: '超预算',
+          target: `O-${jobId}`,
+          result: `已过软预算 ${budgetMinutes(softTimeoutMs)} 分钟，仍在跑`,
+          refs: [jobId],
+        })
+        .catch(() => undefined)
+    }, softTimeoutMs)
+    if (typeof softTimer.unref === 'function') softTimer.unref()
+
+    // 硬预算：过了才升级成终态 + [阻塞] 预览，并明确告诉 Mind 可用 ink_jobs cancel 停住。
     const timer = setTimeout(() => {
       clearInterval(stallTimer)
       // 超时守夜：只投递 [阻塞] 预览，不替 Mind/用户做回滚决定（SPEC §3.4）。
-      engine.updateJob(jobId, { state: 'timeout', endedAt: Date.now() }).catch(() => undefined)
+      engine.updateJob(jobId, { state: 'timeout', timeoutAt: Date.now(), endedAt: Date.now() }).catch(() => undefined)
       const synthetic = engine.state.jobs.get(jobId) ?? { id: jobId, loopId: loop.id, branchId, label: input.goal.slice(0, 40) }
       // 超时是 Ink 视角的终态：任务卡一起收口；若之后仍有产出，走晚到结果审计，不再冒充活跃任务。
       void settleCard(ctx, agent, teamTask, '未完成（超时）')
@@ -407,17 +545,17 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
         .deliverNote(
           fallbackPreview(
             synthetic,
-            `O-${jobId} 超时未回（预算：${input.budget}）`,
-            '要不要换一种做法重试？',
-            `没有可用的停止入口；若它之后仍返回，产出会按晚到结果记账（job ${jobId}）。`,
+            `O-${jobId} 超时仍在跑（预算 ${budgetMinutes(hardTimeoutMs)} 分钟）`,
+            '要现在停掉它，还是继续等？',
+            `可用 ink_jobs cancel ${jobId} 停住；若它之后仍返回，产出会按晚到结果记账（job ${jobId}）。`,
           ),
           { blocking: true },
         )
         .catch((error) => warn(`守夜投递失败：${error?.message ?? error}`))
-    }, timeoutMs)
+    }, hardTimeoutMs)
     if (typeof timer.unref === 'function') timer.unref()
 
-    running.set(jobId, { activation, timer, stallTimer, engine, agent })
+    running.set(jobId, { activation, timer, stallTimer, softTimer, engine, agent, cancelRequested: false, cancelReason: null })
 
     // 任务板归中间层（Ink）——这里只是把契约交给它开卡。
     const teamTask = await (async () => {
@@ -433,10 +571,40 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     activation.result
       .then(async (result) => {
         clearTimeout(timer)
+        clearTimeout(softTimer)
         clearInterval(stallTimer)
+        // settle 前先读最新 patch：cancelRequested / timeoutAt 可能来自 updateJob，不在闭包里。
+        const entry = running.get(jobId)
+        const settledJob = engine.state.jobs.get(jobId)
+        const canceled = entry?.cancelRequested === true || settledJob?.cancelRequested === true
+        const cancelReason = entry?.cancelReason ?? null
         running.delete(jobId)
         childEngines.delete(String(activation.childId))
         childProgress.delete(String(activation.childId))
+        progress.delete(String(activation.childId))
+        if (canceled) {
+          // 取消优先于一切终态：不编译、不进草稿，只投一条非阻塞预览说明它真的停住了。
+          await engine.updateJob(jobId, { state: 'canceled', endedAt: Date.now(), stopReason: 'canceled' })
+          await engine
+            .recordAction({
+              action: '取消',
+              target: `O-${jobId}`,
+              result: cancelReason === null ? '按请求停住' : cancelReason,
+              refs: [jobId],
+            })
+            .catch(() => undefined)
+          await settleCard(ctx, agent, teamTask, '已取消')
+          const note = fallbackPreview(
+            { id: jobId, loopId: loop.id, branchId, label: input.goal.slice(0, 40) },
+            `O-${jobId} 已停住`,
+            '要不要换个方式重开？',
+          )
+          note.why = 'operator:canceled'
+          note.detail = cancelReason === null ? '按请求停止；没有编译结果，也不进草稿。' : `停止原因：${cancelReason}；没有编译结果，也不进草稿。`
+          await engine.deliverNote(note)
+          return
+        }
+        const timedOutBefore = settledJob?.state === 'timeout'
         const text = (result?.output ?? [])
           .filter((block) => block?.type === 'text')
           .map((block) => block.text ?? '')
@@ -448,7 +616,25 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
           stopReason: result?.stopReason ?? null,
           // alpha.4 起 diagnostic 专门承载非 completed 的原因；rc.1 同形，落账不影响旧宿主。
           diagnostic: typeof result?.diagnostic === 'string' ? result.diagnostic.slice(0, 4096) : null,
+          // 超时之后才回来的产出：留痕，读运行时视图时不再冒充活跃作业。
+          ...(timedOutBefore ? { lateAfterTimeout: true } : {}),
         })
+        if (timedOutBefore) {
+          // 超时问句已进收件箱：结果晚到时显式标 superseded，不静默消失。
+          try {
+            if (typeof engine.supersedeLoopInbox === 'function') await engine.supersedeLoopInbox(loop.id, 'late-result')
+          } catch (error) {
+            warn(`晚到结果收尾失败：${error?.message ?? error}`)
+          }
+          await engine
+            .recordAction({
+              action: '晚到',
+              target: `O-${jobId}`,
+              result: String(result?.stopReason ?? 'unknown'),
+              refs: [jobId],
+            })
+            .catch(() => undefined)
+        }
         await engine
           .recordAction({
             action: result?.stopReason === 'completed' ? '完成' : '失败',
@@ -505,10 +691,12 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
       })
       .catch(async (error) => {
         clearTimeout(timer)
+        clearTimeout(softTimer)
         clearInterval(stallTimer)
         running.delete(jobId)
         childEngines.delete(String(activation.childId))
         childProgress.delete(String(activation.childId))
+        progress.delete(String(activation.childId))
         try {
           await engine.updateJob(jobId, { state: 'failed', endedAt: Date.now(), stopReason: 'settle-threw' })
           await engine
@@ -557,5 +745,64 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     return childEngines.get(id)
   }
 
-  return { start, list, engineForChild }
+  /** 作业运行时视图：最近动静、最近日志行、最近文件与尾部输出；不在跑就是 null。 */
+  const runtime = (jobId) => {
+    const id = String(jobId ?? '')
+    const entry = running.get(id)
+    if (entry === undefined) return null
+    const childId = String(entry.activation?.childId ?? '')
+    const tracked = progress.get(childId)
+    const lines = Array.isArray(tracked?.lines) ? tracked.lines : []
+    const files = Array.isArray(tracked?.files) ? tracked.files : []
+    return {
+      jobId: id,
+      childId,
+      lastActivityAt: tracked?.lastAt ?? null,
+      lastLogLine: lines.length === 0 ? null : lines[lines.length - 1],
+      lastFile: files.length === 0 ? null : files[files.length - 1],
+      tail: [...lines],
+    }
+  }
+
+  /** 尾部输出：默认最近 20 行，环形缓冲最多 40 行。 */
+  const tail = (jobId, n = 20) => {
+    const entry = running.get(String(jobId ?? ''))
+    if (entry === undefined) return []
+    const tracked = progress.get(String(entry.activation?.childId ?? ''))
+    const lines = Array.isArray(tracked?.lines) ? tracked.lines : []
+    const count = Math.max(0, Math.floor(Number(n) || 20))
+    if (count === 0) return []
+    return lines.slice(-count)
+  }
+
+  /**
+   * 停住一个在跑的作业：清定时器 → 标 cancelRequested → 释放子会话。
+   * 终态由 activation.result 的 settle 统一收尾（canceled 分支优先，不编译）。
+   */
+  const cancel = async (jobId, { reason = null } = {}) => {
+    const id = String(jobId ?? '')
+    const entry = running.get(id)
+    if (entry === undefined) return { jobId: id, canceled: false, reason: 'not-running' }
+    if (entry.cancelRequested === true) return { jobId: id, canceled: false, reason: 'already-canceled' }
+    // 宿主没有 dispose 契约时不要假装停住：告诉调用方不支持，任务继续按自己的路径收尾。
+    if (typeof entry.activation?.dispose !== 'function') {
+      return { jobId: id, canceled: false, reason: 'host-unsupported' }
+    }
+    entry.cancelRequested = true
+    entry.cancelReason = reason === null || reason === undefined ? null : String(reason).slice(0, 120)
+    if (entry.softTimer !== undefined) clearTimeout(entry.softTimer)
+    if (entry.timer !== undefined) clearTimeout(entry.timer)
+    if (entry.stallTimer !== undefined) clearInterval(entry.stallTimer)
+    await entry.engine.updateJob(id, { cancelRequested: true })
+    let disposed = false
+    try {
+      await entry.activation.dispose()
+      disposed = true
+    } catch (error) {
+      warn(`取消作业时停止子会话失败：${error?.message ?? error}`)
+    }
+    return { jobId: id, canceled: true, disposed, stoppedAt: Date.now(), reason: entry.cancelReason }
+  }
+
+  return { start, list, runtime, tail, cancel, engineForChild }
 }
