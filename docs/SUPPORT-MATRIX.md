@@ -2,7 +2,7 @@
 
 | 项目 | 支持范围 |
 |---|---|
-| 包 | `miopiik-dsh` 0.4.0 |
+| 包 | `miopiik-dsh` 0.4.1 |
 | 运行环境 | DSH Web，兼容 DSH `0.2.2-rc.1` 与 `0.3.0-rc.1`（后者为适配基线，已实机装载）。Node.js ≥ 23.6（DSH 0.3.x 自身要求 24.22.3 及以上） |
 | 依赖 | 无宿主补丁依赖。IUI 可独立安装 |
 | 安装 | npm、GitHub tarball、DSH Discover 或本地 checkout。安装后重启 profile |
