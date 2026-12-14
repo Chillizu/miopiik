@@ -60,14 +60,20 @@ export function registerTools(ctx, engines, operator, services = {}) {
     tool({
       name: 'ink_jobs',
       description:
-        'Background jobs: list what is actually running (state, elapsed, last activity, last file, whether it can be stopped), read the tail of one job\'s recent output, or stop one. Use list before claiming "nothing is running"; stop only when the direction is clearly wrong or the user asked to stop.',
+        'Background jobs: list what is actually running (state, elapsed, last activity, last file, whether it can be stopped), read the tail of one job\'s recent output, stop one, or steer one. Use list before claiming "nothing is running"; stop only when the direction is clearly wrong or the user asked to stop. Steer (纠偏) is different from stop: it sends one new instruction into the same live child session instead of killing it.',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['list', 'tail', 'cancel'] },
+          action: { type: 'string', enum: ['list', 'tail', 'cancel', 'steer'] },
           id: { type: 'string', description: 'Job id such as J-14.' },
           lines: { type: 'number', description: 'For tail: how many recent lines (default 20, max 200).' },
           reason: { type: 'string', description: 'For stop: why it is being stopped (kept in the ledger).' },
+          message: { type: 'string', description: 'For steer: one sentence saying what to change. Required for steer.' },
+          apply: {
+            type: 'string',
+            enum: ['next_step', 'immediate'],
+            description: 'For steer: next_step (default) lets the child pick it up at its next step boundary; immediate parks the message and interrupts the current turn.',
+          },
         },
         required: ['action'],
         additionalProperties: false,
@@ -76,6 +82,10 @@ export function registerTools(ctx, engines, operator, services = {}) {
         const engine = engineFor(exec)
         if (args.action === 'list') return engine.jobReport()
         if (typeof args.id !== 'string' || args.id === '') throw new Error(`${args.action} 需要 id`)
+        if (args.action === 'steer') {
+          if (typeof args.message !== 'string' || args.message.trim() === '') throw new Error('steer 需要 message：一句话说明要改什么')
+          return engine.steerJob(args.id, args.message, { apply: args.apply })
+        }
         if (args.action === 'tail') return { id: args.id, lines: engine.jobTail(args.id, args.lines ?? 20) }
         if (args.action === 'cancel') return engine.cancelJob(args.id, args.reason ?? null)
         throw new Error(`未知动作：${args.action}`)
@@ -208,14 +218,17 @@ export function registerTools(ctx, engines, operator, services = {}) {
     tool({
       name: 'ink_inbox',
       description:
-        "Ink's inbox: one-line previews you can open, mark read, or defer when they don't fit the conversation. Deferred items stay in history and stop appearing in automatic context.",
+        "Ink's inbox: one-line previews you can open, mark read, defer, or answer when a pending question needs a decision. An answer (retry/skip/wait) is recorded once, is idempotent, and takes the item out of the pending view and the L3 budget. Deferred items stay in history and stop appearing in automatic context.",
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['list', 'open', 'read', 'star', 'unstar', 'defer'] },
+          action: { type: 'string', enum: ['list', 'open', 'read', 'star', 'unstar', 'defer', 'answer'] },
           id: { type: 'string', description: 'Inbox item id such as I-1.' },
           all: { type: 'boolean', description: 'List all unread and deferred items without the preview budget.' },
           zone: { type: 'string', enum: ['unread', 'history', 'starred'], description: 'Which inbox area to list.' },
+          decision: { type: 'string', enum: ['retry', 'skip', 'wait'], description: 'For answer: retry the work, skip it, or wait — the decision is recorded on the item.' },
+          note: { type: 'string', description: 'For answer: one short reason kept with the decision.' },
+          jobId: { type: 'string', description: 'For answer: the job this question came from, if known.' },
         },
         required: ['action'],
         additionalProperties: false,
@@ -246,6 +259,16 @@ export function registerTools(ctx, engines, operator, services = {}) {
           }
         }
         if (typeof args.id !== 'string') throw new Error(`${args.action} 需要 id`)
+        if (args.action === 'answer') {
+          return {
+            ...(await engine.answerInbox(args.id, {
+              decision: args.decision,
+              note: args.note ?? null,
+              jobId: args.jobId ?? null,
+            })),
+            id: args.id,
+          }
+        }
         await engine.markInbox(args.id, args.action)
         return { ok: true, id: args.id, action: args.action }
       },
@@ -286,6 +309,16 @@ export function registerTools(ctx, engines, operator, services = {}) {
             items: { type: 'string' },
             description:
               'Fact ids (F-…) this contract leans on. They are recorded with the job and read back as inter-branch dependencies on the fishbone; unknown ids are refused. Same rule as ink_branch context facts.',
+          },
+          writeScopes: {
+            type: 'array',
+            items: { type: 'string' },
+            description:
+              'Workspace-relative files or directory prefixes this job will write. A dispatch whose scope overlaps a live job is refused before anything is recorded, so two Operators never edit the same file at once.',
+          },
+          inbox: {
+            type: 'string',
+            description: 'Inbox item id (I-…) this dispatch answers, when the work grew out of a pending question. Recorded on the job as inboxId.',
           },
         },
         required: ['goal'],

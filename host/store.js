@@ -166,7 +166,12 @@ export function applyRecord(state, log, record) {
       else if (record.op === 'star') item.status = 'starred'
       else if (record.op === 'unstar') item.status = 'unread'
       else if (record.op === 'defer') item.status = 'deferred'
-      else if (record.op === 'supersede') {
+      else if (record.op === 'answer') {
+        // 原子回答：状态一旦 answered 就退出待读（PENDING_STATUSES 不含它），
+        // answer 连同 decision/note/jobId/at/by 原样留在条目上，重放后一致。
+        item.status = 'answered'
+        item.answer = record.answer
+      } else if (record.op === 'supersede') {
         item.status = 'superseded'
         item.supersededBy = record.by ?? null
       }

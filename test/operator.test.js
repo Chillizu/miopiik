@@ -77,17 +77,62 @@ test('resolveOperatorModel：支持 provider/model 简写、显式 provider+mode
   assert.equal(resolveOperatorModel({}), null)
 })
 
-function makeMockHarness({ stallMs = 60, timeoutMs = 5000, hardTimeoutMs, config = {}, services = {}, failStart = null } = {}) {
+function makeMockHarness({
+  stallMs = 60,
+  timeoutMs = 5000,
+  hardTimeoutMs,
+  config = {},
+  services = {},
+  failStart = null,
+  noSendMessage = false,
+  noInterrupt = false,
+} = {}) {
   const listeners = new Map()
   const activations = []
   const actions = []
   const drafts = []
   const disposed = []
   const superseded = []
+  // P1a 控制面：纠偏走宿主 sendMessage/interrupt，这里按真实调用形状记录。
+  const calls = []
+  const sendMessages = []
+  const interrupts = []
+  const loops = []
   let resolveActivation
   const resultPromise = new Promise((resolve) => {
     resolveActivation = resolve
   })
+
+  const subagentsService = {
+    list: () => ['subagent'],
+    async startActivation(req) {
+      activations.push(req)
+      if (failStart !== null) throw new Error(failStart)
+      return {
+        childId: 'child-session-1',
+        result: resultPromise,
+        // 真实宿主里 dispose 会打断子会话并让 result 落定；这里同形模拟。
+        async dispose() {
+          disposed.push('child-session-1')
+          resolveActivation({ stopReason: 'canceled', output: [] })
+        },
+      }
+    },
+  }
+  if (!noSendMessage) {
+    subagentsService.sendMessage = async (agent, childId, content, opts) => {
+      calls.push('sendMessage')
+      sendMessages.push({ agent, childId, content, opts })
+      return 'msg-1'
+    }
+  }
+  if (!noInterrupt) {
+    subagentsService.interrupt = async (childId, opts) => {
+      calls.push('interrupt')
+      interrupts.push({ childId, opts })
+      return true
+    }
+  }
 
   const ctx = {
     on(event, fn) {
@@ -100,24 +145,7 @@ function makeMockHarness({ stallMs = 60, timeoutMs = 5000, hardTimeoutMs, config
       for (const fn of listeners.get(event) ?? []) fn(...args)
     },
     get(name) {
-      if (name === 'subagents') {
-        return {
-          list: () => ['subagent'],
-          async startActivation(req) {
-            activations.push(req)
-            if (failStart !== null) throw new Error(failStart)
-            return {
-              childId: 'child-session-1',
-              result: resultPromise,
-              // 真实宿主里 dispose 会打断子会话并让 result 落定；这里同形模拟。
-              async dispose() {
-                disposed.push('child-session-1')
-                resolveActivation({ stopReason: 'canceled', output: [] })
-              },
-            }
-          },
-        }
-      }
+      if (name === 'subagents') return subagentsService
       return undefined
     },
   }
@@ -131,7 +159,8 @@ function makeMockHarness({ stallMs = 60, timeoutMs = 5000, hardTimeoutMs, config
       jobs,
     },
     async addLoop(loop) {
-      return { id: 'L-1', ...loop }
+      loops.push(loop)
+      return { id: `L-${loops.length}`, ...loop }
     },
     async addJob(job) {
       this.state.counters.job += 1
@@ -185,6 +214,10 @@ function makeMockHarness({ stallMs = 60, timeoutMs = 5000, hardTimeoutMs, config
     drafts,
     disposed,
     superseded,
+    loops,
+    calls,
+    sendMessages,
+    interrupts,
     resolveActivation,
   }
 }
@@ -507,4 +540,163 @@ test('晚到结果：超时后返回的结果补 lateAfterTimeout、收口旧问
   assert.deepEqual(h.superseded, [['L-1', 'late-result']], '超时问句要显式标 superseded')
   assert.equal(h.delivered.length, 2, '阻塞超时预览 + 晚到结果预览')
   assert.notEqual(h.delivered[1].opts?.blocking, true, '晚到结果是预览，不再阻塞')
+})
+
+// ── P1a 控制面：steer 纠偏 + writeScopes 预检 + inbox 追溯 ──
+
+test('steer：把新要求送回同一个子会话，记 lastSteer 与「纠偏」动作', async () => {
+  const h = makeMockHarness({ stallMs: 60_000 })
+  const agent = { session: { id: 'parent-session-1' } }
+  await h.operator.start({ agent, engine: h.engine, input: { goal: '要纠偏的任务', draft: true } })
+  const receipt = await h.operator.steer('J-1', '改成只读，不要写文件')
+  assert.equal(receipt.jobId, 'J-1')
+  assert.equal(receipt.messageId, 'msg-1')
+  assert.equal(receipt.apply, 'next_step')
+  assert.equal(h.sendMessages.length, 1)
+  assert.equal(h.sendMessages[0].agent, agent, 'sendMessage 要用发起作业的父 agent')
+  assert.equal(h.sendMessages[0].childId, 'child-session-1')
+  assert.deepEqual(h.sendMessages[0].content, [{ type: 'text', text: '改成只读，不要写文件' }])
+  assert.ok(h.sendMessages[0].opts?.signal instanceof AbortSignal, '要带 10 秒超时信号')
+  assert.deepEqual(h.interrupts, [], 'next_step 不打断当前轮')
+  const lastSteer = h.jobs.get('J-1')?.lastSteer
+  assert.equal(lastSteer?.message, '改成只读，不要写文件')
+  assert.equal(lastSteer?.apply, 'next_step')
+  assert.equal(lastSteer?.messageId, 'msg-1')
+  assert.ok(Number.isFinite(lastSteer?.at))
+  assert.ok(h.actions.some((entry) => entry.action === '纠偏' && entry.target === 'O-J-1'), '纠偏要进动作账本')
+  h.resolveActivation({ stopReason: 'completed', output: [] })
+})
+
+test('steer immediate：先发消息、再 interrupt，消息不会丢', async () => {
+  const h = makeMockHarness({ stallMs: 60_000 })
+  const agent = { session: { id: 'parent-session-1' } }
+  await h.operator.start({ agent, engine: h.engine, input: { goal: '要立即纠偏的任务', draft: true } })
+  const receipt = await h.operator.steer('J-1', '停下来换方向', { apply: 'immediate' })
+  assert.equal(receipt.apply, 'immediate')
+  assert.deepEqual(h.calls, ['sendMessage', 'interrupt'], '必须先送消息进 parked 收件箱再打断')
+  assert.equal(h.interrupts.length, 1)
+  assert.equal(h.interrupts[0].childId, 'child-session-1')
+  assert.equal(h.interrupts[0].opts?.kind, 'ancestor')
+  assert.equal(h.interrupts[0].opts?.agent, agent)
+  assert.equal(h.jobs.get('J-1')?.lastSteer?.apply, 'immediate')
+  h.resolveActivation({ stopReason: 'completed', output: [] })
+})
+
+test('steer：没有 childId 的作业拒绝，不碰宿主', async () => {
+  const h = makeMockHarness({ stallMs: 60_000 })
+  h.jobs.set('J-9', { id: 'J-9', state: 'running', childId: null })
+  await assert.rejects(() => h.operator.steer('J-9', '改一下'), /还没有子会话，无法纠偏/)
+  assert.deepEqual(h.sendMessages, [])
+  // 已结束的作业也不唤醒。
+  h.jobs.set('J-8', { id: 'J-8', state: 'done', childId: 'child-session-1' })
+  await assert.rejects(() => h.operator.steer('J-8', '改一下'), /已经结束/)
+  assert.deepEqual(h.sendMessages, [])
+  // 不存在的作业如实报错。
+  await assert.rejects(() => h.operator.steer('J-404', '改一下'), /没有这个作业/)
+  // 空消息不发送。
+  h.jobs.set('J-7', { id: 'J-7', state: 'running', childId: 'child-session-1' })
+  await assert.rejects(() => h.operator.steer('J-7', '   '), /说明要改什么/)
+  assert.deepEqual(h.sendMessages, [])
+})
+
+test('steer：宿主没有 sendMessage/interrupt 时报「宿主不支持纠偏」', async () => {
+  const noSend = makeMockHarness({ stallMs: 60_000, noSendMessage: true })
+  await startWith(noSend, { goal: '没有 sendMessage 的宿主', draft: true })
+  await assert.rejects(() => noSend.operator.steer('J-1', '改一下'), /宿主不支持纠偏/)
+  assert.equal('lastSteer' in noSend.jobs.get('J-1'), false, '发不出去就不留 lastSteer')
+  noSend.resolveActivation({ stopReason: 'completed', output: [] })
+
+  // immediate 缺 interrupt：先别发半截消息，保持可解释。
+  const noInterrupt = makeMockHarness({ stallMs: 60_000, noInterrupt: true })
+  await startWith(noInterrupt, { goal: '没有 interrupt 的宿主', draft: true })
+  await assert.rejects(
+    () => noInterrupt.operator.steer('J-1', '立刻改', { apply: 'immediate' }),
+    /宿主不支持纠偏/,
+  )
+  assert.deepEqual(noInterrupt.sendMessages, [], '缺 interrupt 时不应先发消息')
+  noInterrupt.resolveActivation({ stopReason: 'completed', output: [] })
+})
+
+test('writeScopes：与在跑作业重叠时拒绝，且不落 loop/job', async () => {
+  const h = makeMockHarness({ stallMs: 60_000 })
+  await startWith(h, { goal: '先占住文件', draft: true, writeScopes: ['host/tools.js'] })
+  assert.deepEqual(h.jobs.get('J-1')?.writeScopes, ['host/tools.js'], '写范围随任务落账')
+  const before = { jobs: h.jobs.size, loops: h.loops.length, counter: h.engine.state.counters.job }
+  // 目录前缀重叠（'host/tools.js' 落在 'host/' 下）与尾斜杠归一化都要拦住。
+  await assert.rejects(
+    () => startWith(h, { goal: '抢同一个文件', draft: true, writeScopes: ['host/'] }),
+    /写范围冲突：J-1 正在写 host\/tools\.js；先等它或换路径/,
+  )
+  await assert.rejects(
+    () => startWith(h, { goal: '尾斜杠也算同一个文件', draft: true, writeScopes: ['host/tools.js/'] }),
+    /写范围冲突：J-1 正在写 host\/tools\.js/,
+  )
+  assert.equal(h.jobs.size, before.jobs, '被写范围拦下时不应该留下脏 job')
+  assert.equal(h.loops.length, before.loops, '冲突先于 addLoop，不留下半开的开环')
+  assert.equal(h.engine.state.counters.job, before.counter)
+  h.resolveActivation({ stopReason: 'completed', output: [] })
+})
+
+test('writeScopes：不重叠放行；已结束的作业不再占住范围', async () => {
+  const h = makeMockHarness({ stallMs: 60_000 })
+  await startWith(h, { goal: '第一件', draft: true, writeScopes: ['host/tools.js'] })
+  const second = await startWith(h, { goal: '第二件', draft: true, writeScopes: ['host/operator.js'] })
+  assert.equal(second.jobId, 'J-2')
+  assert.deepEqual(h.jobs.get('J-2')?.writeScopes, ['host/operator.js'])
+
+  // 跑完的作业让出写范围：同一个路径可以被下一个作业接手。
+  h.resolveActivation({ stopReason: 'completed', output: [] })
+  await wait(30)
+  assert.equal(h.jobs.get('J-1')?.state, 'done')
+  const third = await startWith(h, { goal: '接力写同一个文件', draft: true, writeScopes: ['host/tools.js'] })
+  assert.equal(third.jobId, 'J-3')
+})
+
+test('writeScopes/inbox 缺省时任务记录形状不变（无新字段）', async () => {
+  const h = makeMockHarness({ stallMs: 60_000 })
+  await startWith(h, { goal: '不传写范围与问询', draft: true })
+  const job = h.jobs.get('J-1')
+  assert.deepEqual(Object.keys(job), [
+    'id',
+    'label',
+    'contract',
+    'model',
+    'loopId',
+    'branchId',
+    'childId',
+    'state',
+    'startedAt',
+    'endedAt',
+    'stopReason',
+  ])
+  assert.equal('writeScopes' in job, false, '不传就不写 writeScopes 字段')
+  assert.equal('inboxId' in job, false, '不传就不写 inboxId 字段')
+  h.resolveActivation({ stopReason: 'completed', output: [] })
+})
+
+test('inbox：回答哪条问询随任务落账为 job.inboxId', async () => {
+  const h = makeMockHarness({ stallMs: 60_000 })
+  await startWith(h, { goal: '回答收件箱问询', draft: true, inbox: 'I-3' })
+  assert.equal(h.jobs.get('J-1')?.inboxId, 'I-3')
+  assert.equal('writeScopes' in h.jobs.get('J-1'), false)
+  h.resolveActivation({ stopReason: 'completed', output: [] })
+})
+
+test('工具面守卫：ink_jobs.steer 与 ink_dispatch 的 writeScopes/inbox 参数', () => {
+  const toolsSource = readFileSync(join(here, '..', 'host', 'tools.js'), 'utf8')
+  assert.match(toolsSource, /enum: \['list', 'tail', 'cancel', 'steer'\]/u, 'ink_jobs 的 action 要包含 steer')
+  assert.match(toolsSource, /message: \{ type: 'string'[^\n]*For steer/u, 'steer 需要 message 参数')
+  assert.match(
+    toolsSource,
+    /apply: \{\s*type: 'string',\s*enum: \['next_step', 'immediate'\]/u,
+    'steer 的 apply 只用 next_step / immediate',
+  )
+  assert.match(
+    toolsSource,
+    /engine\.steerJob\(args\.id, args\.message, \{ apply: args\.apply \}\)/u,
+    'execute 要把纠偏交给 engine.steerJob',
+  )
+  assert.match(toolsSource, /steer 需要 message/u, 'execute 要给缺 message 的 steer 报错')
+  assert.match(toolsSource, /writeScopes: \{\s*type: 'array'/u, 'ink_dispatch 要接受 writeScopes')
+  assert.match(toolsSource, /inbox: \{\s*type: 'string'/u, 'ink_dispatch 要接受 inbox')
 })

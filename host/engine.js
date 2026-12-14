@@ -42,6 +42,8 @@ export const INK_TOOL_NAMES = Object.freeze(['ink_status', 'ink_jobs', 'ink_loop
 const MAX_L3_LINES = 12
 const L3_BRIEF_CHARS = 400
 const L3_JOB_CHARS = 180
+/** 收件箱问句的三种原子决定：重新试 / 跳过 / 等（只记账，不替 Mind 动手）。 */
+const INBOX_ANSWERS = Object.freeze(['retry', 'skip', 'wait'])
 
 /** 从内容块里取纯文本（观测只收真人提示与助手最终消息，不碰思维链）。 */
 export function textOf(content) {
@@ -943,7 +945,7 @@ export class Engine {
     }
     if (zone === 'history') {
       return items
-        .filter((item) => item.status === 'read' || item.status === 'deferred' || item.status === 'superseded')
+        .filter((item) => item.status === 'read' || item.status === 'deferred' || item.status === 'superseded' || item.status === 'answered')
         .sort((a, b) => b.createdAt - a.createdAt)
     }
     return this.inboxView({ all: true, includeDeferred: false }).previews.map((entry) => entry.item)
@@ -963,6 +965,44 @@ export class Engine {
   markInbox(id, action) {
     if (!this.state.inbox.has(id)) throw new Error(`没有这条收件箱条目: ${id}`)
     return this.enqueue(() => appendRecord(this.store, 'inbox', { op: action, itemId: id, at: this.now() }))
+  }
+
+  /**
+   * 原子回答一条带问询的收件箱条目：一次落账写清 retry|skip|wait，
+   * 同时把关联作业的 pendingQuestion 记成已答（不改 superseded 等非问询状态）。
+   * 幂等：已答过的条目再答只回 already:true，不再追加账本。
+   */
+  async answerInbox(itemId, { decision, note = null, jobId = null } = {}) {
+    return this.enqueue(async () => {
+      const item = this.state.inbox.get(itemId)
+      if (item === undefined) throw new Error(`没有这条收件箱条目: ${itemId}`)
+      if (item.question === null || item.question === undefined) throw new Error('这条没有问询，不需要回答')
+      if (!INBOX_ANSWERS.includes(decision)) throw new Error(`未知回答决定: ${decision}（只接受 retry|skip|wait）`)
+      if (item.answer !== null && item.answer !== undefined) {
+        return { item, already: true, decision: item.answer.decision }
+      }
+      if (item.status === 'superseded') throw new Error('这条已被结果收尾，不需要回答')
+      const at = this.now()
+      const answer = { decision, note, jobId, at, by: 'mind' }
+      await appendRecord(this.store, 'inbox', { op: 'answer', itemId, answer })
+      // 关联挂起问句：同一条 note 上的 pendingQuestion 记下已答。队列内直接落账，不再入队（避免自锁）。
+      for (const job of [...this.state.jobs.values()]) {
+        const pending = job.pendingQuestion
+        if (pending === null || pending === undefined) continue
+        if (pending.noteId === null || pending.noteId === undefined) continue
+        if (item.noteId === null || pending.noteId !== item.noteId) continue
+        await appendRecord(this.store, 'jobs', {
+          op: 'update',
+          jobId: job.id,
+          patch: { pendingQuestion: { ...pending, answeredAt: at, answer } },
+          at,
+        })
+      }
+      if (typeof jobId === 'string' && jobId !== '' && this.state.jobs.has(jobId)) {
+        await appendRecord(this.store, 'jobs', { op: 'update', jobId, patch: { answerRef: { itemId, decision } }, at })
+      }
+      return { item: this.state.inbox.get(itemId), already: false, decision }
+    })
   }
 
   // ── 派发与投递 ────────────────────────────────────────────────────────
@@ -1064,6 +1104,32 @@ export class Engine {
       refs: [jobId],
     }).catch(() => undefined)
     return receipt
+  }
+
+  /**
+   * 纠偏桥：把一句话送到仍在运行的子会话（宿主句柄 jobRuntime.steer）。
+   * 只转交，不替 Mind 判断方向；apply=next_step 在下一个 step 边界生效，
+   * apply=immediate 由宿主先插话再中断当前步。没有句柄时明确报不支持，不假装成功。
+   */
+  async steerJob(jobId, message, { apply = 'next_step' } = {}) {
+    const job = this.state.jobs.get(jobId)
+    if (job === undefined) throw new Error(`没有这个作业：${jobId}`)
+    if (job.state !== 'running' && job.state !== 'stalled' && job.state !== 'timeout') {
+      throw new Error(`作业 ${jobId} 已经结束（${job.state}），不需要纠偏`)
+    }
+    if (job.childId === null || job.childId === undefined) {
+      throw new Error(`作业 ${jobId} 没有子会话，不能纠偏`)
+    }
+    const text = typeof message === 'string' ? message.trim() : ''
+    if (text === '') throw new Error('纠偏消息不能为空')
+    if (apply !== 'next_step' && apply !== 'immediate') {
+      throw new Error(`未知纠偏方式: ${apply}（只接受 next_step|immediate）`)
+    }
+    if (typeof this.jobRuntime?.steer !== 'function') {
+      throw new Error('当前宿主不支持纠偏：缺少子会话纠偏句柄')
+    }
+    // 账本由 operator 侧记（带 messageId）；这里只做桥，避免同一动作写两笔。
+    return this.jobRuntime.steer(jobId, text, { apply })
   }
 
   /** 晚到结果收尾：同开环上还没回答的超时问句显式标 superseded（不静默消失）。 */

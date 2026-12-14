@@ -1,5 +1,15 @@
 # MiOpIIk Agent 发布说明
 
+## miopiik-dsh 0.4.0
+
+把后台从「可止血」补到「可纠偏、可回答、可防撞」。仍是账本与契约驱动，没有新增常驻进程。
+
+- **纠偏 `ink_jobs steer`**：复用宿主 `subagents.sendMessage` 把一句修正送回同一个子会话；默认在下一个 step 边界生效，`apply: "immediate"` 会先入 parked 收件箱再打断当前轮。账本由 operator 侧记一笔 `lastSteer` 与「纠偏」，桥不重复写。
+- **收件箱原子回答 `ink_inbox answer`**：带问询的条目可记 `retry` / `skip` / `wait`，幂等、可重放，`answered` 自动退出待读与 L3 预算；回答会关联到对应 job 的 `pendingQuestion.answeredAt`。
+- **写范围预检 `writeScopes`**：`ink_dispatch` 可声明会改的路径/目录；与在跑作业重叠时在派发前直接拒绝（不落 loop/job），并同步给共享任务板。不声明时账本形状不变。
+- **追溯**：`ink_dispatch.inbox` 可写清这次派发是在回答哪条问询（`job.inboxId`）。
+- **测试**：`npm test` 340 项，339 通过、1 跳过；含新增 `test/inbox-answer.test.js` 与 operator 控制面用例。
+
 ## miopiik-dsh 0.3.3
 
 把后台从「只能派发」补到「可观测、可止血」。基于首个真实项目会话（18 小时、18 次派发、11 次超时误报）的账本取证：

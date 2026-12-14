@@ -13,11 +13,14 @@
 
 import { teamBoardEnabled } from './compat.js'
 
-/** 开卡：Ink 把一份契约写成一张卡。 */
-export async function openCard(ctx, agent, { jobId, contract }) {
+/** 开卡：Ink 把一份契约写成一张卡。writeScopes 是这张卡占住的写范围。 */
+export async function openCard(ctx, agent, { jobId, contract, writeScopes = [] }) {
   try {
     const teams = ctx.get('agentTeams')
     if (!teamBoardEnabled(teams, agent)) return null
+    const scopes = Array.isArray(writeScopes)
+      ? writeScopes.filter((scope) => typeof scope === 'string' && scope.trim() !== '')
+      : []
     const description = [
       contract.goal,
       contract.deliverables ? `交付：${contract.deliverables}` : null,
@@ -25,12 +28,14 @@ export async function openCard(ctx, agent, { jobId, contract }) {
       contract.acceptanceSample ? `验收样例：${contract.acceptanceSample}` : null,
       contract.boundary ? `边界：${contract.boundary}` : null,
       contract.budget ? `预算：${contract.budget}` : null,
+      scopes.length === 0 ? null : `写范围：${scopes.join('、')}`,
     ]
       .filter((line) => line !== null)
       .join('\n')
     const view = await teams.createTask(agent, {
       subject: `O-${jobId} ${contract.goal}`.slice(0, 80),
       description,
+      ...(scopes.length === 0 ? {} : { writeScopes: scopes }),
     })
     // 开工即认领：卡片在运行期间就该显示「进行中」，而不是一直 pending。
     let claimed = view

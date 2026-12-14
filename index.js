@@ -35,7 +35,7 @@ export function apply(ctx, config) {
   const stateRoot = String(config?.stateRoot ?? DEFAULTS.stateRoot)
   const engines = new Map()
   // 子会话控制句柄：createOperator 建好后填入；Engine 通过它读 tail/最近文件/取消。
-  const jobRuntime = { inspect: null, tail: null, cancel: null }
+  const jobRuntime = { inspect: null, tail: null, cancel: null, steer: null }
   const idleTimers = new Map()
   const trialBusy = new Set()
 
@@ -249,6 +249,7 @@ export function apply(ctx, config) {
   jobRuntime.inspect = (jobId) => operator.runtime?.(jobId) ?? null
   jobRuntime.tail = (jobId, lines) => operator.tail?.(jobId, lines) ?? []
   jobRuntime.cancel = (jobId, options) => operator.cancel(jobId, options)
+  jobRuntime.steer = (jobId, message, options) => operator.steer(jobId, message, options)
   registerTools(ctx, engines, operator, services)
   registerPrompt(ctx, engines)
 }

@@ -26,6 +26,34 @@ const TAIL_LINE_LIMIT = 40
 const TAIL_FILE_LIMIT = 20
 const TAIL_LINE_CHARS = 200
 
+/** 还占着工作区的作业状态：只有这些作业的写范围会拦新的派发。 */
+const LIVE_JOB_STATES = Object.freeze(['running', 'stalled', 'timeout', 'paused'])
+/** 可以纠偏的作业状态：已结束的不再自动恢复。 */
+const STEERABLE_JOB_STATES = Object.freeze(['running', 'stalled', 'timeout'])
+
+/** 写范围归一化：trim 并去掉尾斜杠，空串丢弃（宿主规则要求先做这一步再比）。 */
+function scopeKey(value) {
+  return String(value ?? '').trim().replace(/\/+$/u, '')
+}
+
+/** 把 writeScopes 参数折成可比较的纯路径列表；非数组/非字符串一律丢弃。 */
+function normalizeWriteScopes(value) {
+  if (!Array.isArray(value)) return []
+  const out = []
+  for (const entry of value) {
+    if (typeof entry !== 'string') continue
+    const scope = scopeKey(entry)
+    if (scope !== '' && !out.includes(scope)) out.push(scope)
+  }
+  return out
+}
+
+/** 宿主写范围重叠规则：相等，或一方是另一方的目录前缀。 */
+function writeScopesOverlap(a, b) {
+  if (a === '' || b === '') return false
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)
+}
+
 /** 单行裁剪：按码点截断，避免把代理对切半；空白折叠成空格。 */
 function clipTailLine(value) {
   const text = String(value ?? '').replace(/\s+/gu, ' ').trim()
@@ -285,7 +313,11 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
 
   // facts：派发合约依赖的事实卡 id（ink_dispatch.facts，已由调用方校验存在）。
   // 只随 job 记录落账（job.facts，鱼骨线间往来层的推导源 b）；不传就不写这个字段。
+  // writeScopes / inbox 同样从 input 原样取（ink_dispatch 把 args 整体交给 start）。
   const start = async ({ agent, engine, input, branchId = null, facts = null, mode = null, readOnly = false, readOnlyMaterials = [] }) => {
+    // 写范围（P1a）：只有非空时才参与预检，也才落进 job 记录。
+    const writeScopes = normalizeWriteScopes(input?.writeScopes)
+    const inboxId = typeof input?.inbox === 'string' ? input.inbox.trim() : ''
     const draft = input?.draft === true
     const check = draft ? validateDraft(input) : validateContract(input)
     if (!check.ok) {
@@ -361,6 +393,21 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     let jobId
     let loop
     await withStartLock(engine, async () => {
+      // 写范围预检（P1a）：先于 addLoop/addJob，冲突就一个字节都不落账。
+      if (writeScopes.length > 0) {
+        for (const other of engine.state.jobs.values()) {
+          if (!LIVE_JOB_STATES.includes(String(other?.state))) continue
+          const theirs = normalizeWriteScopes(other?.writeScopes)
+          if (theirs.length === 0) continue
+          for (const mine of writeScopes) {
+            for (const path of theirs) {
+              if (writeScopesOverlap(mine, path)) {
+                throw new Error(`写范围冲突：${other.id} 正在写 ${path}；先等它或换路径`)
+              }
+            }
+          }
+        }
+      }
       jobId = `J-${engine.state.counters.job + 1}`
       loop = await engine.addLoop({
         text: `O-${jobId}：${input.goal}`,
@@ -385,6 +432,9 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
         // 依赖事实随任务落账：不传 facts 时记录形状与现状逐字节一致。
         ...(Array.isArray(facts) ? { facts: facts.map(String) } : {}),
         ...(mode === null ? {} : { mode }),
+        // 写范围与问询来源同样只在非空时落账（缺省时账本形状与 0.3.2 逐字节一致）。
+        ...(writeScopes.length === 0 ? {} : { writeScopes: [...writeScopes] }),
+        ...(inboxId === '' ? {} : { inboxId }),
         childId: null,
         state: 'running',
         startedAt: Date.now(),
@@ -560,7 +610,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     // 任务板归中间层（Ink）——这里只是把契约交给它开卡。
     const teamTask = await (async () => {
       try {
-        return await openCard(ctx, agent, { jobId, contract: effectiveInput })
+        return await openCard(ctx, agent, { jobId, contract: effectiveInput, writeScopes })
       } catch (error) {
         warn(`任务板开卡失败（不影响派发）：${String(error?.message ?? error).slice(0, 120)}`)
         return null
@@ -804,5 +854,77 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     return { jobId: id, canceled: true, disposed, stoppedAt: Date.now(), reason: entry.cancelReason }
   }
 
-  return { start, list, runtime, tail, cancel, engineForChild }
+  /** 作业 id → 所属 Ink 运行时：先看本进程的运行表，再在引擎表里找账本。 */
+  const engineForJob = (jobId) => {
+    const entry = running.get(jobId)
+    if (entry !== undefined) return entry.engine
+    for (const candidate of engines instanceof Map ? engines.values() : []) {
+      if (candidate?.state?.jobs?.has?.(jobId)) return candidate
+    }
+    return undefined
+  }
+
+  /**
+   * 纠偏：把一句新要求送回仍然活着的 Operator 子会话（复用宿主 sendMessage）。
+   *  apply='next_step'（默认）只排队，等子会话下一个步骤边界自己读；
+   *  apply='immediate' 再把消息放进 parked 收件箱后打断当前轮（消息不丢，取消收敛后起新轮）。
+   * 已结束的作业不会被唤醒。
+   */
+  const steer = async (jobId, message, { apply = 'next_step' } = {}) => {
+    const id = String(jobId ?? '').trim()
+    const text = String(message ?? '').trim()
+    if (id === '') throw new Error('纠偏需要 jobId')
+    if (text === '') throw new Error('纠偏需要一句话说明要改什么')
+    const mode = apply === 'immediate' ? 'immediate' : 'next_step'
+    const engine = engineForJob(id)
+    const job = engine?.state?.jobs?.get?.(id)
+    if (job === undefined) throw new Error(`没有这个作业：${id}`)
+    if (!STEERABLE_JOB_STATES.includes(String(job.state))) {
+      throw new Error(`作业 ${id} 已经结束（${job.state}），不能再纠偏`)
+    }
+    if (job.childId === null || job.childId === undefined || String(job.childId).trim() === '') {
+      throw new Error(`作业 ${id} 还没有子会话，无法纠偏`)
+    }
+    const service = subagents()
+    if (service === undefined || typeof service.sendMessage !== 'function') {
+      throw new Error('宿主不支持纠偏：没有可用的 subagents.sendMessage')
+    }
+    // immediate 需要 interrupt 才能让消息立刻生效；缺了就先别发半截，保持可解释。
+    if (mode === 'immediate' && typeof service.interrupt !== 'function') {
+      throw new Error('宿主不支持纠偏：没有可用的 subagents.interrupt')
+    }
+    const sender = running.get(id)?.agent ?? (() => {
+      try {
+        return ctx.get('agents')?.get?.(engine.sessionId)
+      } catch {
+        return undefined
+      }
+    })()
+    if (sender === undefined) throw new Error('宿主不支持纠偏：找不到发起作业的父会话')
+    const childId = String(job.childId)
+    const messageId = await service.sendMessage(
+      sender,
+      childId,
+      [{ type: 'text', text }],
+      { signal: AbortSignal.timeout(10_000) },
+    )
+    if (mode === 'immediate') {
+      // 消息已进 parked 收件箱；打断让取消收敛，下一轮会读到它。
+      await service.interrupt(childId, { kind: 'ancestor', agent: sender })
+    }
+    const at = typeof engine.now === 'function' ? engine.now() : Date.now()
+    const recordedId = messageId === null || messageId === undefined ? null : String(messageId)
+    await engine.updateJob(id, { lastSteer: { message: text, at, apply: mode, messageId: recordedId } })
+    await engine
+      .recordAction({
+        action: '纠偏',
+        target: `O-${id}`,
+        result: mode === 'immediate' ? `立即纠偏：${text.slice(0, 100)}` : `下一步纠偏：${text.slice(0, 100)}`,
+        refs: [id],
+      })
+      .catch(() => undefined)
+    return { jobId: id, messageId, apply: mode }
+  }
+
+  return { start, list, runtime, tail, cancel, steer, engineForChild }
 }
