@@ -2866,7 +2866,7 @@ window.__ModuleLoader__.load({
       ['conversationCompile', '回合结束静默提炼结论与未结事项', 'checkbox'],
       ['operatorModel', 'Operator 派发模型（provider/model；留空跟随会话）', 'text'],
       ['activeLoopCap', '活跃未结事项上限', 'number'],
-      ['operatorTimeoutMs', 'Operator 软预算（毫秒；只提醒不打断）', 'number'],
+      ['operatorTimeoutMs', 'Operator 任务超时阈值（毫秒）', 'number'],
       ['operatorHardTimeoutMs', 'Operator 硬预算（毫秒；到点才阻塞上报并建议取消）', 'number'],
     ]
 
