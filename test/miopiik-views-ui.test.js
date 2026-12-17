@@ -714,6 +714,36 @@ test('鱼骨：无往来且无汇回/放弃时泳道区一行淡字；有往来�
   }
 })
 
+test('鱼骨：还没有任何分支时仍显示主干对话，不再误报空状态', async () => {
+  const ctx = await fixture()
+  try {
+    await ctx.engine.observe({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '还没开分支时的一轮对话' }] } })
+    await ctx.engine.queue
+    const snapshot = ctx.engine.backstageSnapshot()
+    assert.equal(snapshot.graph.branches.length, 0)
+    assert.ok(snapshot.graph.turns.length > 0)
+    const nodes = loadViews({ snapshot }).walk()
+    assert.ok(nodes.some((node) => node.props?.['data-miopiik-graph'] === '1'), '没有分支时也要画主干鱼骨')
+    const hint = byAttr(nodes, 'data-miopiik-no-links', '1')
+    assert.ok(hint !== undefined, '无分支时给主干提示')
+    assert.match(String(hint.children[0]), /graph\.trunkOnly/u)
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
+test('鱼骨：既没有分支也没有对话时才显示空状态', async () => {
+  const ctx = await fixture()
+  try {
+    const snapshot = ctx.engine.backstageSnapshot()
+    const nodes = loadViews({ snapshot }).walk()
+    assert.equal(nodes.some((node) => node.props?.['data-miopiik-graph'] === '1'), false)
+    assert.ok(textOf(nodes).includes('graph.empty'))
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
 test('鱼骨：选中分支（细节面板展开）时整图缩宽适配列宽，viewBox 不变，收起复原', async () => {
   const ctx = await fixture()
   try {

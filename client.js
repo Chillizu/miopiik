@@ -978,7 +978,10 @@ window.__ModuleLoader__.load({
         return () => observer.disconnect()
       }, [])
 
-      if (graph === undefined || branches.length === 0) {
+      if (
+        graph === undefined
+        || (branches.length === 0 && (graph.turns ?? []).length === 0 && (graph.events ?? []).length === 0 && rawMindEvents.length === 0)
+      ) {
         return h('div', { style: { padding: 32, color: C.muted, fontSize: 13 } }, t('graph.empty'))
       }
 
@@ -1121,21 +1124,22 @@ window.__ModuleLoader__.load({
       // 泳道区给一行淡字，有内容就不显示——如实说空，不硬凑。
       if (links.length === 0 && !events.some((event) => event.kind === 'merge' || event.kind === 'abandon')) {
         const laneEnd = laneBase + branches.length * laneW
-        const lowestForkY = Math.max(...branches.map((branch) => laneTop(branch)))
+        const noBranches = branches.length === 0
+        const lowestForkY = noBranches ? padTop : Math.max(...branches.map((branch) => laneTop(branch)))
         marks.push(
           h(
             'text',
             {
               key: 'nolinks',
               'data-miopiik-no-links': '1',
-              x: (laneBase + laneEnd) / 2,
-              y: Math.min(lowestForkY + 20, H - 26),
+              x: noBranches ? leftX + (W - leftX) / 2 : (laneBase + laneEnd) / 2,
+              y: noBranches ? H - 26 : Math.min(lowestForkY + 20, H - 26),
               textAnchor: 'middle',
               fontSize: 11,
               fill: C.muted,
               opacity: 0.75,
             },
-            t('graph.noLinks'),
+            noBranches ? t('graph.trunkOnly') : t('graph.noLinks'),
           ),
         )
       }
@@ -3369,6 +3373,7 @@ window.__ModuleLoader__.load({
       'tab.audit': '审计',
       'graph.title': '鱼骨图',
       'graph.empty': '还没有分支。',
+      'graph.trunkOnly': '还没有分支；先显示主干对话。',
       'graph.close': '关闭详情',
       'graph.premise': '前提',
       'graph.quotes': '引用',
@@ -3703,6 +3708,7 @@ window.__ModuleLoader__.load({
       'tab.audit': 'Audit',
       'graph.title': 'Fishbone graph',
       'graph.empty': 'No branches yet.',
+      'graph.trunkOnly': 'No branches yet; showing the trunk conversation.',
       'graph.close': 'Close details',
       'graph.premise': 'Premise',
       'graph.quotes': 'Quotes',
