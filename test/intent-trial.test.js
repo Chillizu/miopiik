@@ -373,7 +373,74 @@ test('Ink 主动只读核验：无需用户说试做，走现有 Operator 且子
   }
 })
 
-test('编译状态保真：建议/待定不落成事实，保留为待定项', async () => {
+test('Ink 只读核验：最多三份材料逐份限制，越出授权路径的 read 被拒', async () => {
+  const ctx = await fixture()
+  try {
+    await writeFile(join(ctx.dir, 'a.md'), '# A')
+    await writeFile(join(ctx.dir, 'b.html'), '<p>B</p>')
+    await writeFile(join(ctx.dir, 'private.md'), 'secret')
+    await ctx.engine.observe({
+      type: 'user/message',
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: '只读对照 a.md 和 b.html。' }] },
+    })
+    await ctx.engine.queue
+    const branch = await ctx.engine.openBranch({ label: '多材料核对' })
+    await ctx.engine.applyInspection({
+      branch: branch.id,
+      reason: '对照两份已点名材料',
+      refs: ['U-1'],
+      materials: ['a.md', 'b.html'],
+      contract: { ...CONTRACT, goal: '核对两份材料', boundary: '只读' },
+    })
+    assert.equal(ctx.engine.dueInspections().length, 1)
+    const started = await dispatchDueInspections({ agent: ctx.exec.agent, engine: ctx.engine, operator: ctx.operator })
+    assert.equal(started.length, 1)
+    const promptText = ctx.activations[0].request.prompt[0].text
+    assert.match(promptText, /授权材料（2 份/)
+    assert.match(promptText, /a\.md/)
+    assert.match(promptText, /b\.html/)
+    assert.equal(ctx.guards.length, 1)
+    assert.equal(ctx.guards[0]({ name: 'read', arguments: { file_path: join(ctx.dir, 'a.md') } }), undefined)
+    assert.equal(ctx.guards[0]({ name: 'read', arguments: { file_path: join(ctx.dir, 'b.html') } }), undefined)
+    assert.match(ctx.guards[0]({ name: 'read', arguments: { file_path: join(ctx.dir, 'private.md') } }), /outside authorization/)
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
+test('自然研究：没有点名文件时使用工作区只读查找，不能写或越界读', async () => {
+  const ctx = await fixture()
+  try {
+    await writeFile(join(ctx.dir, 'a.md'), '# A')
+    await ctx.engine.observe({
+      type: 'user/message',
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: '我想知道这个项目里的实现会不会在没人的时候主动唤醒。先别改代码。' }] },
+    })
+    await ctx.engine.queue
+    const branch = await ctx.engine.openBranch({ label: '了解主动唤醒' })
+    const inquiry = await ctx.engine.applyInquiry({
+      branch: branch.id,
+      question: '用户没发言时现实现会不会主动唤回',
+      refs: ['U-1'],
+    })
+    assert.equal(inquiry.inspection.scope, 'workspace')
+    assert.deepEqual(inquiry.inspection.materials, [])
+    assert.equal(ctx.engine.dueInspections().length, 1)
+    const started = await dispatchDueInspections({ agent: ctx.exec.agent, engine: ctx.engine, operator: ctx.operator })
+    assert.equal(started.length, 1)
+    assert.match(ctx.activations[0].request.prompt[0].text, /只读研究范围：当前工作区/u)
+    assert.deepEqual(ctx.restrictions[0].allow, ['read', 'glob', 'grep'])
+    assert.equal(ctx.guards.length, 1)
+    assert.equal(ctx.guards[0]({ name: 'read', arguments: { file_path: join(ctx.dir, 'a.md') } }), undefined)
+    assert.equal(ctx.guards[0]({ name: 'grep', arguments: { path: ctx.dir } }), undefined)
+    assert.match(ctx.guards[0]({ name: 'read', arguments: { file_path: '/etc/passwd' } }), /outside workspace/u)
+    assert.match(ctx.guards[0]({ name: 'write', arguments: {} }), /only read, glob and grep/u)
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
+test('编译状态保真：建议/待定不落成事实，也不自动长成开环', async () => {
   const ctx = await fixture()
   try {
     await ctx.engine.observe({
@@ -391,7 +458,7 @@ test('编译状态保真：建议/待定不落成事实，保留为待定项', a
       question: '',
     })
     assert.equal(ctx.engine.listFacts().some((fact) => fact.claim.includes('倾向逐词')), false)
-    assert.equal(ctx.engine.listLoops().some((loop) => loop.text.includes('倾向逐词') && loop.status === 'active'), true)
+    assert.equal(ctx.engine.listLoops().some((loop) => loop.text.includes('倾向逐词') && loop.status === 'active'), false)
   } finally {
     await ctx.cleanup()
   }

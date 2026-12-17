@@ -6,7 +6,7 @@ import { Script, createContext } from 'node:vm'
 const root = new URL('../', import.meta.url)
 const clientPath = new URL('client.js', root)
 
-// 一个面：插件页（plugins.bundle.config）上面一句话介绍、下面 5 个真实控件，
+// 一个面：插件页（plugins.bundle.config）上面一句话介绍、下面 6 个真实控件，
 // 控件经 configForms.get('miopiik-dsh') 实时读写当前生效配置。
 const SLOT_NAMES = ['plugins.bundle.config']
 
@@ -180,6 +180,7 @@ const plain = (value) => JSON.parse(JSON.stringify(value))
 
 const FIELD_DEFAULTS = {
   conversationCompile: true,
+  conciseReplies: false,
   operatorModel: null,
   activeLoopCap: 12,
   operatorTimeoutMs: 1200000,
@@ -188,6 +189,7 @@ const FIELD_DEFAULTS = {
 
 const FIELD_VALUES = {
   conversationCompile: true,
+  conciseReplies: false,
   operatorModel: 'opencode-go/glm-5.3',
   activeLoopCap: 12,
   operatorTimeoutMs: 1200000,
@@ -235,7 +237,7 @@ test('插件页上半部分只有一句话介绍，不再有架构长文与组�
   assert.equal(nodes.filter((node) => node.type === 'p' && node.props?.style?.fontSize === 14).length, 1, '介绍区只应有一个段落')
 })
 
-test('插件页下半部分是 5 个真实控件：经 configForms 读当前值，保存走 mutate', async () => {
+test('插件页下半部分是 6 个真实控件：经 configForms 读当前值，保存走 mutate', async () => {
   const form = makeFakeForm({
     value: { ...FIELD_VALUES },
     base: {},
@@ -248,15 +250,17 @@ test('插件页下半部分是 5 个真实控件：经 configForms 读当前值�
 
   assert.ok(nodes.some((node) => node.props?.['data-miopiik-configuration'] === '1'), '配置应在插件页下半部分')
 
-  // 恰好 5 个输入控件，类型与键一一对应，初值来自 snapshot.value。
+  // 恰好 6 个输入控件，类型与键一一对应，初值来自 snapshot.value。
   const inputs = nodes.filter((node) => node.type === 'input')
-  assert.equal(inputs.length, 5, '只应有 5 个控件')
+  assert.equal(inputs.length, 6, '只应有 6 个控件')
   assert.deepEqual(
     inputs.map((node) => node.props['data-miopiak-input'] ?? node.props['data-miopiik-input']).sort(),
     [...Object.keys(FIELD_DEFAULTS)].sort(),
   )
   assert.equal(inputOf(nodes, 'conversationCompile').props.type, 'checkbox')
   assert.equal(inputOf(nodes, 'conversationCompile').props.checked, true)
+  assert.equal(inputOf(nodes, 'conciseReplies').props.type, 'checkbox')
+  assert.equal(inputOf(nodes, 'conciseReplies').props.checked, false)
   assert.equal(inputOf(nodes, 'operatorModel').props.type, 'text')
   assert.equal(inputOf(nodes, 'operatorModel').props.value, 'opencode-go/glm-5.3')
   assert.equal(inputOf(nodes, 'activeLoopCap').props.type, 'number')

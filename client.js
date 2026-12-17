@@ -946,7 +946,7 @@ window.__ModuleLoader__.load({
      * 形状语言：圆 = Ink 侧事件，方 = Operator 任务，菱形 = Mind 动作，颜色 = 状态。
      */
     function FishboneView(props) {
-      const { sessionId, useProjection, onOpenStream, onOpenFact, onOpenJob, onTraceMind, focusBranch } = props ?? {}
+      const { sessionId, useProjection, onOpenStream, onOpenFact, onOpenJob, onTraceMind, focusBranch, compact } = props ?? {}
       const snapshot = typeof useProjection === 'function' ? useProjection('miopiikBackstage') : undefined
       const graph = snapshot?.graph
       const [hover, setHover] = React.useState(null)
@@ -956,7 +956,7 @@ window.__ModuleLoader__.load({
       }, [focusBranch])
       const branches = graph?.branches ?? []
       const events = graph?.events ?? []
-      const mindEvents = graph?.mindEvents ?? []
+      const rawMindEvents = graph?.mindEvents ?? []
       // 画布宽度跟着可用列宽走：泳道摊开而不是挤在中间一条窄带里。
       const [avail, setAvail] = React.useState(0)
       const canvasRef = React.useRef(null)
@@ -984,6 +984,35 @@ window.__ModuleLoader__.load({
 
       // 泳道布局：左脊（对话轮次）+ Mind 泳道 + 每分支一条泳道，时间一律向下。
       const turns = graph?.turns ?? []
+      // 同一轮里连续记录多个开环，不再铺成一片菱形：合并成一个带数量的标记，细节仍在流水里。
+      const mindEvents = (() => {
+        const anchors = turns.slice().sort((a, b) => (a.at ?? 0) - (b.at ?? 0))
+        const groups = new Map()
+        const sequence = []
+        for (const event of rawMindEvents) {
+          if (event?.kind !== 'loop.add') {
+            sequence.push({ event })
+            continue
+          }
+          let key = 'pre'
+          for (const turn of anchors) {
+            if ((turn.at ?? 0) <= (event.at ?? 0)) key = `turn:${turn.turn}`
+          }
+          let group = groups.get(key)
+          if (group === undefined) {
+            group = { first: event, count: 0, refs: new Set() }
+            groups.set(key, group)
+            sequence.push({ group })
+          }
+          group.count += 1
+          for (const ref of event.refs ?? []) group.refs.add(String(ref))
+        }
+        return sequence.map((entry) => {
+          if (entry.event !== undefined) return entry.event
+          const { first, count, refs } = entry.group
+          return count === 1 ? first : { ...first, label: `开环 ×${count}`, refs: [...refs] }
+        })
+      })()
       const windowLabel =
         graph.turnsTruncated === true
           ? `${t('graph.recentTurns')} ${turns.length}/${graph.turnsTotal}`
@@ -1016,6 +1045,8 @@ window.__ModuleLoader__.load({
       const mindLaneX = leftX + 14
       const turnTextX = leftX + 34
       const W = Math.max(560, laneBase + branches.length * laneW + 16)
+      // 手机/窄容器：图形保持可读宽度并允许横向滚动，分支详情改为在下方展开，不再把 SVG 压成细字。
+      const tight = compact === true || (avail > 0 && avail < 700)
 
       const timeline = [
         ...turns.map((turn) => ({ kind: 'turn', at: turn.at ?? 0, turn })),
@@ -1153,12 +1184,13 @@ window.__ModuleLoader__.load({
           ),
         )
         marks.push(h('line', { key: `lanebase-${branch.id}`, x1: x, y1: top, x2: x, y2: bottom, stroke: isHot ? C.text : C.border, strokeWidth: isHot ? 1.5 : 1, opacity: isHot ? 0.9 : 0.7 }))
-        marks.push(h('path', { key: `forkline-${branch.id}`, d: `M ${leftX},${top} C ${leftX + 60},${top} ${x - 50},${top} ${x - 6},${top}`, fill: 'none', stroke: isHot ? C.text : C.link, strokeWidth: isHot ? 1.5 : 1, opacity: isHot ? 1 : 0.85 }))
+        // 接出弧只在分支泳道口画一小段，不横穿主干轮次文字。
+        marks.push(h('path', { key: `forkline-${branch.id}`, d: `M ${x - 38},${top} C ${x - 28},${top} ${x - 16},${top} ${x - 6},${top}`, fill: 'none', stroke: isHot ? C.text : C.link, strokeWidth: isHot ? 1.5 : 1, opacity: isHot ? 1 : 0.85 }))
         marks.push(h('path', { key: `forkarr-${branch.id}`, d: `M ${x - 7},${top - 4} L ${x},${top} L ${x - 7},${top + 4} Z`, fill: isHot ? C.text : C.link, opacity: isHot ? 1 : 0.9 }))
         const my = eventY(`merge:${branch.id}`)
         if (my !== undefined) {
-          marks.push(h('path', { key: `backline-${branch.id}`, d: `M ${x - 6},${my} C ${x - 60},${my} ${leftX + 60},${my} ${leftX + 6},${my}`, fill: 'none', stroke: isHot ? C.text : C.link, strokeWidth: isHot ? 1.5 : 1, strokeDasharray: '4 4', opacity: isHot ? 1 : 0.8 }))
-          marks.push(h('path', { key: `backarr-${branch.id}`, d: `M ${leftX + 7},${my - 4} L ${leftX},${my} L ${leftX + 7},${my + 4} Z`, fill: isHot ? C.text : C.link, opacity: isHot ? 1 : 0.9 }))
+          marks.push(h('path', { key: `backline-${branch.id}`, d: `M ${x - 6},${my} C ${x - 16},${my} ${x - 28},${my} ${x - 38},${my}`, fill: 'none', stroke: isHot ? C.text : C.link, strokeWidth: isHot ? 1.5 : 1, strokeDasharray: '4 4', opacity: isHot ? 1 : 0.8 }))
+          marks.push(h('path', { key: `backarr-${branch.id}`, d: `M ${x - 31},${my - 4} L ${x - 38},${my} L ${x - 31},${my + 4} Z`, fill: isHot ? C.text : C.link, opacity: isHot ? 1 : 0.9 }))
         }
       }
 
@@ -1271,6 +1303,7 @@ window.__ModuleLoader__.load({
       }
 
       const chosen = selected === null ? null : branches.find((branch) => branch.id === selected) ?? null
+      const shrinkGraph = chosen !== null && !tight
       // 悬停气泡：链接给事实号；job 给状态与 stopReason；分支给摘要与进度；
       // Mind 菱形给 label + refs + 时间（§13.10：署名行不用点开就能认出是哪一步）。
       const bubble = (() => {
@@ -1365,16 +1398,48 @@ window.__ModuleLoader__.load({
 
       return h(
         'div',
-        { style: { display: 'flex', minHeight: 0, height: '100%' } },
+        { style: { display: 'flex', flexDirection: tight ? 'column' : 'row', minHeight: 0, height: tight ? 'auto' : '100%' } },
         h(
           'div',
           { ref: canvasRef, style: { flex: '1 1 auto', minWidth: 0, display: 'flex', flexDirection: 'column', minHeight: 0 } },
           h(
             'div',
-            { style: { flex: 'none', display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, padding: '14px 20px 6px' } },
+            { style: { flex: 'none', display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, padding: tight ? '12px 12px 6px' : '14px 20px 6px' } },
             h(CountsStrip, { graph }),
           ),
-          h('div', { style: { flex: 'none', padding: '0 20px' } }, legendBar),
+          h('div', { style: { flex: 'none', padding: tight ? '0 12px' : '0 20px' } }, legendBar),
+          tight && branches.length > 0
+            ? h(
+                'div',
+                { 'data-miopiik-branch-chips': '1', style: { flex: 'none', display: 'flex', gap: 8, overflowX: 'auto', WebkitOverflowScrolling: 'touch', scrollbarWidth: 'none', padding: '0 12px 10px' } },
+                ...branches.map((branch) =>
+                  h(
+                    'button',
+                    {
+                      key: branch.id,
+                      type: 'button',
+                      'data-miopiik-branch-chip': branch.id,
+                      'aria-pressed': selected === branch.id ? 'true' : 'false',
+                      onClick: () => setSelected(selected === branch.id ? null : branch.id),
+                      style: {
+                        flex: '0 0 auto',
+                        minHeight: 44,
+                        padding: '8px 12px',
+                        border: `0.5px solid ${selected === branch.id ? C.brand : C.border}`,
+                        borderRadius: 18,
+                        background: selected === branch.id ? C.layer1 : 'transparent',
+                        color: selected === branch.id ? C.brand : C.text,
+                        fontSize: 12,
+                        cursor: 'pointer',
+                        whiteSpace: 'nowrap',
+                        touchAction: 'manipulation',
+                      },
+                    },
+                    `${branch.id} ${branch.label}`,
+                  ),
+                ),
+              )
+            : null,
           h(
             'div',
             {
@@ -1383,9 +1448,11 @@ window.__ModuleLoader__.load({
                 flex: '1 1 auto',
                 minHeight: 0,
                 // 视图容器的高度取决于外层，给一个视口上限才能真的滚起来
-                maxHeight: 'calc(100vh - 250px)',
+                maxHeight: tight ? 'min(62vh, 560px)' : 'calc(100vh - 250px)',
                 overflow: 'auto',
-                padding: '0 20px 140px',
+                WebkitOverflowScrolling: 'touch',
+                overscrollBehavior: 'contain',
+                padding: tight ? '0 12px 28px' : '0 20px 140px',
               },
             },
             h(
@@ -1393,8 +1460,10 @@ window.__ModuleLoader__.load({
               {
                 style: {
                   position: 'relative',
-                  width: '100%',
-                  margin: '0 auto',
+                  width: tight ? `${W}px` : '100%',
+                  minWidth: tight ? `${W}px` : 0,
+                  boxSizing: 'border-box',
+                  margin: tight ? '0' : '0 auto',
                   border: `0.5px solid ${C.border}`,
                   borderRadius: 10,
                   background: C.layer1,
@@ -1404,7 +1473,7 @@ window.__ModuleLoader__.load({
               },
               // 选中分支（细节面板展开）时整图缩宽适配可用列宽：viewBox 不变，
               // width 交给容器（100%），高度按宽高比随动——泳道区不再被面板挤走。
-              chosen !== null
+              shrinkGraph
                 ? h(
                     'svg',
                     {
@@ -1439,8 +1508,8 @@ window.__ModuleLoader__.load({
                         position: 'absolute',
                         // 缩宽态（细节面板展开）下画布按百分比铺开，气泡坐标同步用百分比，
                         // 才能钉在缩放后的同一个画布位置上。
-                        left: chosen !== null ? `${((Math.min(bubble.x, W - 240) / W) * 100).toFixed(3)}%` : Math.min(bubble.x, W - 240),
-                        top: chosen !== null ? `${((Math.max(bubble.y, 0) / H) * 100).toFixed(3)}%` : Math.max(bubble.y, 0),
+                        left: shrinkGraph ? `${((Math.min(bubble.x, W - 240) / W) * 100).toFixed(3)}%` : Math.min(bubble.x, W - 240),
+                        top: shrinkGraph ? `${((Math.max(bubble.y, 0) / H) * 100).toFixed(3)}%` : Math.max(bubble.y, 0),
                         width: 232,
                         padding: '8px 10px',
                         border: `0.5px solid ${C.border}`,
@@ -1465,11 +1534,15 @@ window.__ModuleLoader__.load({
               {
                 'data-miopiik-branch-detail': chosen.id,
                 style: {
-                  flex: '0 0 340px',
+                  flex: tight ? 'none' : '0 0 340px',
+                  width: tight ? '100%' : undefined,
+                  maxWidth: '100%',
+                  boxSizing: 'border-box',
                   minHeight: 0,
-                  borderLeft: `0.5px solid ${C.border}`,
-                  overflow: 'auto',
-                  padding: '16px 18px 24px',
+                  borderTop: tight ? `0.5px solid ${C.border}` : undefined,
+                  borderLeft: tight ? 0 : `0.5px solid ${C.border}`,
+                  overflow: tight ? 'visible' : 'auto',
+                  padding: tight ? '16px 14px 24px' : '16px 18px 24px',
                   display: 'flex',
                   flexDirection: 'column',
                   gap: 10,
@@ -1480,14 +1553,14 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 } },
-                h('strong', { style: { fontSize: 14 } }, `${chosen.id} ${chosen.label}`),
+                h('strong', { style: { fontSize: 14, minWidth: 0, overflowWrap: 'anywhere' } }, `${chosen.id} ${chosen.label}`),
                 h(
                   'button',
                   {
                     type: 'button',
                     onClick: () => setSelected(null),
                     'aria-label': t('graph.close'),
-                    style: { border: 0, background: 'transparent', color: C.muted, cursor: 'pointer', fontSize: 13 },
+                    style: { border: 0, background: 'transparent', color: C.muted, cursor: 'pointer', fontSize: 18, minWidth: 44, minHeight: 44, touchAction: 'manipulation' },
                   },
                   '×',
                 ),
@@ -1500,13 +1573,15 @@ window.__ModuleLoader__.load({
                       onClick: () => onOpenStream(chosen.id),
                       style: {
                         alignSelf: 'flex-start',
-                        padding: '3px 10px',
+                        padding: '7px 12px',
+                        minHeight: tight ? 44 : 36,
                         border: `0.5px solid ${C.brand}`,
                         borderRadius: 12,
                         background: 'transparent',
                         color: C.brand,
                         cursor: 'pointer',
-                        fontSize: 11,
+                        fontSize: 12,
+                        touchAction: 'manipulation',
                       },
                     },
                     t('graph.openStream'),
@@ -1522,7 +1597,7 @@ window.__ModuleLoader__.load({
                     { style: { fontSize: 12, lineHeight: '18px' } },
                     h('div', { style: { color: C.muted, marginBottom: 2 } }, t('graph.quotes')),
                     ...chosen.quotes.map((quote, index) =>
-                      h('div', { key: index, style: { borderLeft: `2px solid ${C.border}`, paddingLeft: 8, marginBottom: 2 } }, quote),
+                      h('div', { key: index, style: { borderLeft: `2px solid ${C.border}`, paddingLeft: 8, marginBottom: 2, maxHeight: 180, overflowY: 'auto', overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' } }, quote),
                     ),
                   )
                 : null,
@@ -1532,6 +1607,30 @@ window.__ModuleLoader__.load({
                     { style: { fontSize: 12, lineHeight: '18px' } },
                     h('div', { style: { color: C.muted, marginBottom: 2 } }, t('graph.facts')),
                     h('div', null, chosen.facts.join('、')),
+                  )
+                : null,
+              chosen.inquiry
+                ? h(
+                    'div',
+                    { 'data-miopiik-inquiry': chosen.id, style: { fontSize: 12, lineHeight: '18px' } },
+                    h('div', { style: { color: C.muted } }, t('graph.research')),
+                    h('div', null, chosen.inquiry.question),
+                    h('div', { style: { color: C.muted } }, `${t('graph.impact')}：${chosen.inquiry.decisionImpact}`),
+                    (chosen.inspection?.materials ?? []).length > 0
+                      ? h('div', { style: { color: C.muted } }, `${t('graph.materials')}：${chosen.inspection.materials.join('、')}`)
+                      : null,
+                  )
+                : null,
+              chosen.judgment
+                ? h(
+                    'div',
+                    { 'data-miopiik-judgment': chosen.id, style: { fontSize: 12, lineHeight: '18px' } },
+                    h('div', { style: { color: C.muted } }, t('graph.evidence')),
+                    h('div', null, chosen.judgment.evidence),
+                    h('div', null, h('span', { style: { color: C.muted } }, `${t('graph.adviceChange')}：`), chosen.judgment.change),
+                    chosen.judgment.unknown
+                      ? h('div', { style: { color: C.muted } }, `${t('graph.unknown')}：${chosen.judgment.unknown}`)
+                      : null,
                   )
                 : null,
               h('div', { style: { fontSize: 12, color: C.muted } }, t('graph.jobs')),
@@ -1546,15 +1645,29 @@ window.__ModuleLoader__.load({
                         key: job.id,
                         'data-miopiik-job': job.id,
                         onClick: () => (typeof onOpenJob === 'function' ? onOpenJob(job.id) : undefined),
+                        role: 'button',
+                        tabIndex: 0,
+                        onKeyDown: (event) => {
+                          if ((event.key === 'Enter' || event.key === ' ') && typeof onOpenJob === 'function') {
+                            event.preventDefault()
+                            onOpenJob(job.id)
+                          }
+                        },
                         style: {
                           display: 'flex',
                           flexDirection: 'column',
                           gap: 2,
                           fontSize: 12,
                           cursor: 'pointer',
-                          padding: '4px 6px',
+                          padding: '8px 8px',
+                          minHeight: tight ? 44 : 36,
                           border: `1px solid ${C.border}`,
                           borderRadius: 6,
+                          background: 'transparent',
+                          color: C.text,
+                          width: '100%',
+                          textAlign: 'left',
+                          touchAction: 'manipulation',
                         },
                       },
                       h(
@@ -1687,6 +1800,7 @@ window.__ModuleLoader__.load({
       }, [])
       // 这个布局下会话区在 1280 视口只有约 950px，阈值要按实际可用宽度定。
       const wide = width >= 900
+      const compact = width > 0 && width < 640
       const [streamFilter, setStreamFilter] = React.useState(null) // {branch} | {id, open} | null
       const [focusBranch, setFocusBranch] = React.useState(null)
       const openStream = (branchId) => {
@@ -1712,6 +1826,21 @@ window.__ModuleLoader__.load({
         ['stream', t('tab.stream')],
         ['context', t('tab.context')],
       ]
+      const onTabKeyDown = (event, current) => {
+        const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End']
+        if (!keys.includes(event.key)) return
+        event.preventDefault()
+        const ids = tabs.map(([id]) => id)
+        const index = ids.indexOf(current)
+        const next = event.key === 'Home'
+          ? 0
+          : event.key === 'End'
+            ? ids.length - 1
+            : (index + (event.key === 'ArrowRight' ? 1 : ids.length - 1)) % ids.length
+        setTab(ids[next])
+        const buttons = event.currentTarget?.parentElement?.querySelectorAll?.('[role="tab"]')
+        if (buttons && typeof buttons[next]?.focus === 'function') buttons[next].focus()
+      }
       return h(
         'div',
         {
@@ -1738,10 +1867,13 @@ window.__ModuleLoader__.load({
             role: 'tablist',
             style: {
               display: 'flex',
-              gap: 22,
-              padding: '10px 22px 0',
+              gap: compact ? 16 : 22,
+              padding: compact ? '4px 12px 0' : '10px 22px 0',
               borderBottom: `0.5px solid ${C.border}`,
               flex: 'none',
+              overflowX: 'auto',
+              WebkitOverflowScrolling: 'touch',
+              scrollbarWidth: 'none',
             },
           },
           ...tabs.map(([id, label]) =>
@@ -1752,9 +1884,14 @@ window.__ModuleLoader__.load({
                 type: 'button',
                 role: 'tab',
                 'aria-selected': tab === id ? 'true' : 'false',
+                'aria-controls': `miopiik-panel-${id}`,
+                id: `miopiik-tab-${id}`,
+                tabIndex: tab === id ? 0 : -1,
                 onClick: () => setTab(id),
+                onKeyDown: (event) => onTabKeyDown(event, id),
                 style: {
-                  padding: '0 2px 9px',
+                  padding: compact ? '10px 2px 11px' : '8px 2px 9px',
+                  minHeight: 40,
                   border: 0,
                   borderBottom: tab === id ? `2px solid ${C.brand}` : '2px solid transparent',
                   background: 'transparent',
@@ -1764,6 +1901,8 @@ window.__ModuleLoader__.load({
                   fontWeight: 500,
                   lineHeight: '16px',
                   whiteSpace: 'nowrap',
+                  flex: 'none',
+                  touchAction: 'manipulation',
                 },
               },
               label,
@@ -1778,28 +1917,36 @@ window.__ModuleLoader__.load({
               style: {
                 marginLeft: 'auto',
                 marginBottom: 9,
-                padding: '2px 9px',
+                padding: compact ? '8px 10px' : '4px 10px',
+                minHeight: compact ? 36 : 28,
                 border: `0.5px solid ${C.border}`,
                 borderRadius: 12,
                 background: 'transparent',
                 color: C.muted,
                 cursor: 'pointer',
-                fontSize: 11,
-                whiteSpace: 'nowrap',
-              },
+                  fontSize: 11,
+                  whiteSpace: 'nowrap',
+                  flex: 'none',
+                  touchAction: 'manipulation',
+                },
             },
             t('rightbar.open'),
           ),
         ),
         h(
           'div',
-          { style: { flex: '1 1 auto', minHeight: 0, overflow: 'auto', padding: tab === 'graph' ? 0 : '18px 22px' } },
+          {
+            id: `miopiik-panel-${tab}`,
+            role: 'tabpanel',
+            'aria-labelledby': `miopiik-tab-${tab}`,
+            style: { flex: '1 1 auto', minHeight: 0, overflow: 'auto', padding: tab === 'graph' ? 0 : compact ? '12px 12px' : '18px 22px' },
+          },
           tab === 'graph'
             ? wide
               ? h(
                   'div',
                   { style: { display: 'flex', minHeight: 0, height: '100%' } },
-                  h('div', { style: { flex: '1 1 auto', minWidth: 0, minHeight: 0 } }, h(FishboneView, { ...props, onOpenStream: openStream, onOpenFact: (factId) => traceId(factId), onOpenJob: (jobId) => traceId(jobId), onTraceMind: traceMind, focusBranch })),
+                  h('div', { style: { flex: '1 1 auto', minWidth: 0, minHeight: 0 } }, h(FishboneView, { ...props, compact, onOpenStream: openStream, onOpenFact: (factId) => traceId(factId), onOpenJob: (jobId) => traceId(jobId), onTraceMind: traceMind, focusBranch })),
                   h(
                     'div',
                     {
@@ -1815,14 +1962,15 @@ window.__ModuleLoader__.load({
                     h(ListPane, { snapshot, sessionId }),
                   ),
                 )
-              : h(FishboneView, { ...props, onOpenStream: openStream, onOpenFact: (factId) => traceId(factId), onOpenJob: (jobId) => traceId(jobId), onTraceMind: traceMind, focusBranch })
+              : h(FishboneView, { ...props, compact, onOpenStream: openStream, onOpenFact: (factId) => traceId(factId), onOpenJob: (jobId) => traceId(jobId), onTraceMind: traceMind, focusBranch })
             : tab === 'list'
               ? h(ListPane, { snapshot, sessionId })
               : tab === 'context'
-              ? h(ContextPane, { snapshot, onTraceId: traceId })
+              ? h(ContextPane, { snapshot, onTraceId: traceId, compact })
               : h(StreamPane, {
                   snapshot,
                   sessionId,
+                  compact,
                   filter: streamFilter,
                   onClearFilter: () => setStreamFilter(null),
                   onOpenGraph: openGraph,
@@ -1936,7 +2084,7 @@ window.__ModuleLoader__.load({
      * 每行 id 都能点去流水溯源（F-x/L-n 按账本 id，I-x 直达详情）。
      * 旧的装配明细（inkContext head/tail + 候选）收进默认折叠小节。
      */
-    function ContextPane({ snapshot, onTraceId }) {
+    function ContextPane({ snapshot, onTraceId, compact = false }) {
       const l3 = snapshot?.l3
       const inkContext = snapshot?.inkContext
       const candidates = snapshot?.candidates ?? []
@@ -1969,13 +2117,13 @@ window.__ModuleLoader__.load({
 
       return h(
         'div',
-        { style: { display: 'flex', flexDirection: 'column', gap: 18, padding: '4px 2px 24px', maxWidth: 780 } },
+        { style: { display: 'flex', flexDirection: 'column', gap: 18, padding: compact ? '2px 0 24px' : '4px 2px 24px', maxWidth: 780, minWidth: 0 } },
         h(
           Section,
           { title: t('ctx.l3') },
           h(
             'div',
-            { style: { display: 'flex', alignItems: 'center', gap: 10 } },
+            { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
             h(
               'button',
               {
@@ -2310,7 +2458,7 @@ window.__ModuleLoader__.load({
       return label === key ? String(kind ?? '') : label
     }
 
-    function StreamPane({ snapshot, sessionId, filter = null, onClearFilter, onOpenGraph }) {
+    function StreamPane({ snapshot, sessionId, filter = null, onClearFilter, onOpenGraph, compact = false }) {
       const audit = snapshot?.audit
       const [server, setServer] = React.useState(null) // { rows, cursor, params } | null = 尾窗模式
       const [busy, setBusy] = React.useState(false)
@@ -2423,14 +2571,14 @@ window.__ModuleLoader__.load({
             type: 'button',
             title: t('stream.clearTrace'),
             onClick: () => (typeof onClearFilter === 'function' ? onClearFilter() : undefined),
-            style: { padding: '3px 9px', border: `0.5px solid ${C.brand}`, borderRadius: 12, background: C.brand, color: '#fff', cursor: 'pointer', fontSize: 11 },
+            style: { padding: compact ? '8px 10px' : '5px 10px', minHeight: compact ? 44 : 28, border: `0.5px solid ${C.brand}`, borderRadius: 12, background: C.brand, color: '#fff', cursor: 'pointer', fontSize: 12, touchAction: 'manipulation' },
           },
           chip,
         )
 
       return h(
         'div',
-        { style: { display: 'flex', gap: 16, alignItems: 'flex-start' } },
+        { style: { display: 'flex', flexDirection: compact ? 'column' : 'row', gap: compact ? 12 : 16, alignItems: compact ? 'stretch' : 'flex-start' } },
         h(
           'div',
           { style: { flex: '1 1 auto', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 10 } },
@@ -2451,13 +2599,15 @@ window.__ModuleLoader__.load({
                   },
                   'aria-pressed': kind === entry ? 'true' : 'false',
                   style: {
-                    padding: '3px 9px',
+                    padding: compact ? '8px 10px' : '5px 10px',
+                    minHeight: compact ? 44 : 28,
                     border: `0.5px solid ${kind === entry ? C.brand : C.border}`,
                     borderRadius: 12,
                     background: 'transparent',
                     color: kind === entry ? C.brand : C.muted,
                     cursor: 'pointer',
-                    fontSize: 11,
+                    fontSize: 12,
+                    touchAction: 'manipulation',
                   },
                 },
                 entry === 'all'
@@ -2470,14 +2620,16 @@ window.__ModuleLoader__.load({
               onChange: (event) => setQuery(event.target.value),
               placeholder: t('stream.search'),
               style: {
-                flex: '0 0 160px',
-                marginLeft: 'auto',
-                padding: '4px 10px',
+                flex: compact ? '1 1 140px' : '0 0 160px',
+                marginLeft: compact ? 0 : 'auto',
+                minWidth: 0,
+                minHeight: compact ? 44 : 28,
+                padding: '7px 10px',
                 border: `0.5px solid ${C.border}`,
                 borderRadius: 12,
                 background: 'transparent',
                 color: C.text,
-                fontSize: 11,
+                fontSize: compact ? 13 : 11,
                 outline: 'none',
               },
             }),
@@ -2518,16 +2670,27 @@ window.__ModuleLoader__.load({
                     key,
                     'data-miopiik-row': key,
                     onClick: () => setOpen(open === key ? null : key),
+                    role: 'button',
+                    tabIndex: 0,
+                    onKeyDown: (event) => {
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault()
+                        setOpen(open === key ? null : key)
+                      }
+                    },
                     style: {
                       display: 'flex',
                       gap: 10,
                       alignItems: 'baseline',
-                      padding: '6px 4px',
+                      flexWrap: compact ? 'wrap' : 'nowrap',
+                      padding: compact ? '10px 6px' : '6px 4px',
+                      minHeight: compact ? 44 : undefined,
                       margin: '0 -4px',
                       borderRadius: 6,
                       borderBottom: `0.5px solid ${C.border}`,
                       cursor: 'pointer',
                       background: open === key ? C.layer1 : 'transparent',
+                      touchAction: 'manipulation',
                     },
                   },
                   h(
@@ -2552,19 +2715,19 @@ window.__ModuleLoader__.load({
                     },
                     streamKindLabel(row.kind),
                   ),
-                  h('span', { style: { flex: '1 1 auto', minWidth: 0, fontSize: 12, color: C.text } }, row.claim),
-                  row.branch ? h('span', { style: { flex: 'none', fontSize: 11, color: C.muted } }, row.branch) : null,
+                  h('span', { style: { flex: '1 1 160px', minWidth: 0, fontSize: 12, color: C.text, overflowWrap: 'anywhere' } }, row.claim),
+                  row.branch ? h('span', { style: { flex: 'none', fontSize: 11, color: C.muted, maxWidth: compact ? 86 : undefined, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, row.branch) : null,
                   // 行面小签放在行尾：行内前三格（时间/kind/结论）次序不动，既有消费不破。
                   h(ActorChip, { actor: row.actor }),
                 ),
               ),
         ),
-        chosen === null ? null : h(StreamDetail, { row: chosen.row, onClose: () => setOpen(null), onOpenGraph }),
+        chosen === null ? null : h(StreamDetail, { row: chosen.row, compact, onClose: () => setOpen(null), onOpenGraph }),
       )
     }
 
     /** 点开的详情：把这条记录里能看的都放出来，不截断成一行。 */
-    function StreamDetail({ row, onClose, onOpenGraph }) {
+    function StreamDetail({ row, compact = false, onClose, onOpenGraph }) {
       const block = (label, value) =>
         value === null || value === undefined || value === ''
           ? null
@@ -2577,25 +2740,44 @@ window.__ModuleLoader__.load({
       return h(
         'aside',
         {
-          style: {
-            flex: '0 0 380px',
-            maxHeight: 'calc(100vh - 260px)',
-            overflow: 'auto',
-            border: `0.5px solid ${C.border}`,
-            borderRadius: 10,
-            background: C.layer1,
-            padding: '14px 16px 18px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 10,
-            color: C.text,
-          },
+          style: compact
+            ? {
+                position: 'fixed',
+                left: 12,
+                right: 12,
+                bottom: 12,
+                zIndex: 60,
+                maxHeight: '72vh',
+                overflow: 'auto',
+                border: `0.5px solid ${C.border}`,
+                borderRadius: 14,
+                background: C.overlay,
+                boxShadow: '0 12px 40px rgba(0,0,0,0.22)',
+                padding: '14px 14px 18px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+                color: C.text,
+              }
+            : {
+                flex: '0 0 380px',
+                maxHeight: 'calc(100vh - 260px)',
+                overflow: 'auto',
+                border: `0.5px solid ${C.border}`,
+                borderRadius: 10,
+                background: C.layer1,
+                padding: '14px 16px 18px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+                color: C.text,
+              },
         },
         h(
           'div',
           { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 } },
           h('strong', { style: { fontSize: 13 } }, `${row.id} · ${row.kindLabel ?? row.kind}`),
-          h('button', { type: 'button', onClick: onClose, 'aria-label': t('graph.close'), style: { border: 0, background: 'transparent', color: C.muted, cursor: 'pointer', fontSize: 13 } }, '×'),
+          h('button', { type: 'button', onClick: onClose, 'aria-label': t('graph.close'), style: { border: 0, background: 'transparent', color: C.muted, cursor: 'pointer', fontSize: 18, minWidth: 44, minHeight: 44, touchAction: 'manipulation' } }, '×'),
         ),
         block(t('stream.detailClaim'), row.claim),
         block('why', row.why),
@@ -2855,15 +3037,16 @@ window.__ModuleLoader__.load({
 
 
     // 官方插件管理页只声明 plugins.bundle.config 一个配置 slot；MiOpIIk 的
-    // 介绍与配置都收在这一个 slot 里：上面一句话介绍，下面 5 个真实生效的控件。
+    // 介绍与配置都收在这一个 slot 里：上面一句话介绍，下面 6 个真实生效的控件。
     // 控件数据来自 DSH settings 服务（configForms.get('miopiik-dsh')），保存走
     // mutate → Host 落盘 profile patch 层 → volatile 引用原位更新，免重启生效。
     const MIO_PLUGIN_ENTRY = 'miopiik-dsh'
 
-    // 5 个实时生效的配置项；键与 host/config-defaults.js 的 VOLATILE_KEYS 一致，
+    // 实时生效的配置项；键与 host/config-defaults.js 的 VOLATILE_KEYS 一致，
     // test/settings.test.js 会校验两边不漂移。
     const MIO_FIELDS = [
       ['conversationCompile', '回合结束静默提炼结论与未结事项', 'checkbox'],
+      ['conciseReplies', '回答更简洁：先给判断、按需展开（默认关）', 'checkbox'],
       ['operatorModel', 'Operator 派发模型（provider/model；留空跟随会话）', 'text'],
       ['activeLoopCap', '活跃未结事项上限', 'number'],
       ['operatorTimeoutMs', 'Operator 任务超时阈值（毫秒）', 'number'],
@@ -2993,7 +3176,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    // 插件页一个面说完：上面一句话介绍（是什么），下面 5 个真实控件（改了就生效）。
+    // 插件页一个面说完：上面一句话介绍（是什么），下面 6 个真实控件（改了就生效）。
     // hook 次数不随 form 在场与否变化：无服务时挂空订阅，读取保持稳定。
     const MIO_NULL_SUBSCRIBE = () => () => {}
     const MIO_NULL_SNAPSHOT = () => null
@@ -3190,6 +3373,12 @@ window.__ModuleLoader__.load({
       'graph.premise': '前提',
       'graph.quotes': '引用',
       'graph.facts': '依赖事实',
+      'graph.research': '待弄清的问题',
+      'graph.impact': '会改变',
+      'graph.materials': '核验材料',
+      'graph.evidence': '证据',
+      'graph.adviceChange': '判断变化',
+      'graph.unknown': '仍未知',
       'graph.jobs': '任务',
       'graph.noJobs': '这个分支上没有任务。',
       'graph.merged': '汇回',
@@ -3518,6 +3707,12 @@ window.__ModuleLoader__.load({
       'graph.premise': 'Premise',
       'graph.quotes': 'Quotes',
       'graph.facts': 'Facts',
+      'graph.research': 'Research question',
+      'graph.impact': 'Changes',
+      'graph.materials': 'Materials',
+      'graph.evidence': 'Evidence',
+      'graph.adviceChange': 'Judgment change',
+      'graph.unknown': 'Still unknown',
       'graph.jobs': 'Jobs',
       'graph.noJobs': 'No jobs on this branch.',
       'graph.merged': 'Merged',

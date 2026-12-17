@@ -316,6 +316,12 @@ export function registerTools(ctx, engines, operator, services = {}) {
             description:
               'Workspace-relative files or directory prefixes this job will write. A dispatch whose scope overlaps a live job is refused before anything is recorded, so two Operators never edit the same file at once.',
           },
+          resources: {
+            type: 'array',
+            items: { type: 'string' },
+            description:
+              'Optional exclusive shared resources (e.g. "audio-output", "printer:x1") this job will use. A dispatch is refused while a live job or an unconfirmed stop still holds the same resource.',
+          },
           inbox: {
             type: 'string',
             description: 'Inbox item id (I-…) this dispatch answers, when the work grew out of a pending question. Recorded on the job as inboxId.',
@@ -567,11 +573,11 @@ export function registerTools(ctx, engines, operator, services = {}) {
     tool({
       name: 'ink_branch',
       description:
-        'The fishbone: branches anchored to the conversation. Use open or intent to hand Ink an idea worth trying; Ink judges it after the turn. This is the default when the user wants to keep discussing while a trial runs: pass intent.agreed=true and the details, then answer the user\'s next question immediately. Keep the one-line branch summary current and merge its conclusion back into the conversation.',
+        'The fishbone: branches anchored to the conversation. Use open or intent to hand Ink an idea worth trying; Ink judges it after the turn. This is the default when the user wants to keep discussing while a trial runs: pass intent.agreed=true and the details, then answer the user\'s next question immediately. For inquiry you may pass an existing id, or just a label: Ink reuses or opens that branch for you. Use inquiry to record a question whose answer would change current advice (not an authorization to execute), judgment when evidence changes the advice, and acknowledge once that judgment informed your reply so L3 stops repeating it. Keep the one-line branch summary current and merge its conclusion back into the conversation.',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['list', 'open', 'get', 'summary', 'context', 'intent', 'merge', 'abandon'] },
+          action: { type: 'string', enum: ['list', 'open', 'get', 'summary', 'context', 'intent', 'merge', 'abandon', 'inquiry', 'judgment', 'acknowledge'] },
           id: { type: 'string', description: 'Branch id such as B-1.' },
           label: { type: 'string', description: 'Short name of the thread, as the user would say it.' },
           summary: { type: 'string', description: 'One line: what this branch is after.' },
@@ -598,6 +604,19 @@ export function registerTools(ctx, engines, operator, services = {}) {
             additionalProperties: true,
             description: 'Propose the trial in the branch summary. Set intent.agreed=true only when the user explicitly agreed to that trial in their latest message. Ink decides whether to defer, or try and complete the optional contract with goal, deliverables, acceptance, acceptanceSample, boundary, and budget.',
           },
+          question: { type: 'string', description: 'For inquiry: the concrete unknown that would change current advice.' },
+          decisionImpact: { type: 'string', description: 'For inquiry: how the current advice would change under each answer.' },
+          material: { type: 'string', description: 'For inquiry: optional single relative path explicitly named by the user (legacy alias for materials).' },
+          materials: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'For inquiry: optional paths explicitly named by the user. Omit to let Ink perform a bounded read-only search of project files with read/glob/grep; this never authorizes writes, commands, network or devices.',
+          },
+          prior: { type: 'string', description: 'For judgment: the previous advice or belief.' },
+          evidence: { type: 'string', description: 'For judgment: what was observed, with its source.' },
+          change: { type: 'string', description: 'For judgment: how the advice changes now.' },
+          unknown: { type: 'string', description: 'For judgment: what remains unknown.' },
+          verdict: { type: 'string', enum: ['supported', 'refuted', 'inconclusive'], description: 'For judgment: does the evidence support, refute, or fail to decide the prior belief.' },
         },
         required: ['action'],
         additionalProperties: false,
@@ -647,6 +666,61 @@ export function registerTools(ctx, engines, operator, services = {}) {
           case 'abandon': {
             if (typeof args.id !== 'string') throw new Error('abandon 需要 id')
             return { branch: await engine.abandonBranch(args.id, { reason: args.reason }) }
+          }
+          case 'inquiry': {
+            let branchId = typeof args.id === 'string' ? args.id.trim() : ''
+            const label = typeof args.label === 'string' ? args.label.trim() : ''
+            if (branchId === '' && label !== '') {
+              const existing = engine.listBranches().find((entry) => entry.status === 'open' && entry.label === label)
+              if (existing !== undefined) {
+                branchId = existing.id
+              } else {
+                const created = await engine.openBranch({
+                  label,
+                  summary: typeof args.summary === 'string' && args.summary.trim() !== '' ? args.summary : (typeof args.question === 'string' ? args.question.slice(0, 200) : label),
+                  premise: typeof args.premise === 'string' ? args.premise : '',
+                  quotes: Array.isArray(args.quotes) ? args.quotes : [],
+                  facts: Array.isArray(args.facts) ? args.facts : [],
+                  forkedAtTurn: typeof args.forkedAtTurn === 'number' ? args.forkedAtTurn : undefined,
+                })
+                branchId = created.id
+              }
+            }
+            if (branchId === '') throw new Error('inquiry 需要 id 或 label')
+            const seq = typeof engine.latestUserSeq === 'function' ? engine.latestUserSeq() : 0
+            const materials = [
+              ...(Array.isArray(args.materials) ? args.materials : []),
+              ...(typeof args.material === 'string' && args.material.trim() !== '' ? [args.material.trim()] : []),
+            ]
+              .filter((entry) => typeof entry === 'string' && entry.trim() !== '')
+              .map((entry) => entry.trim())
+              .slice(0, 3)
+            const branch = await engine.applyInquiry({
+              branch: branchId,
+              question: args.question,
+              decisionImpact: args.decisionImpact,
+              refs: seq > 0 ? [`U-${seq}`] : [],
+              materials,
+            })
+            return { branch, recorded: branch !== null && branch !== undefined }
+          }
+          case 'judgment': {
+            if (typeof args.id !== 'string') throw new Error('judgment 需要 id')
+            const branch = await engine.applyInquiryJudgment({
+              branch: args.id,
+              prior: args.prior,
+              evidence: args.evidence,
+              change: args.change,
+              unknown: args.unknown,
+              verdict: args.verdict,
+              refs: [`U-${engine.latestUserSeq()}`],
+            })
+            return { branch, recorded: branch !== null && branch !== undefined }
+          }
+          case 'acknowledge': {
+            if (typeof args.id !== 'string') throw new Error('acknowledge 需要 id')
+            const branch = await engine.acknowledgeInquiryJudgment(args.id)
+            return { branch, acknowledged: branch?.judgment?.acknowledged === true }
           }
           default:
             throw new Error(`未知 action: ${args.action}`)

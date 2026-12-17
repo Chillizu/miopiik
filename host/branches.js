@@ -45,6 +45,10 @@ export function makeBranch(input) {
     intent: input.intent ?? null,
     /** Ink 主动提出的只读核验；与用户授权试做分开，不把旧授权续到新方案。 */
     inspection: input.inspection ?? null,
+    /** 值得弄清的问题：什么会改变判断、哪些材料可查、何时停；不是执行授权。 */
+    inquiry: input.inquiry ?? null,
+    /** 已到达的研究结果：旧判断 → 证据 → 建议变化 → 仍未知。 */
+    judgment: input.judgment ?? null,
     createdAt: at,
     updatedAt: at,
     settledAt: null,
@@ -70,6 +74,21 @@ export function renderBranchSlice(branch, facts) {
       const fact = facts.get(id)
       lines.push(fact === undefined ? `- [${id}]（事实卡不存在）` : `- [${id}] ${fact.claim}`)
     }
+  }
+  if (branch.inquiry !== null && branch.inquiry !== undefined) {
+    const inquiry = branch.inquiry
+    lines.push(`研究问题（${inquiry.status}，修订 ${inquiry.revision ?? 1}）：${inquiry.question}`)
+    lines.push(`会改变：${inquiry.decisionImpact}`)
+    if (inquiry.scope) lines.push(`范围：${inquiry.scope}`)
+    if (inquiry.stopWhen) lines.push(`停止条件：${inquiry.stopWhen}`)
+    if (inquiry.materials.length > 0) lines.push(`已授权材料：${inquiry.materials.join('、')}`)
+  }
+  if (branch.judgment !== null && branch.judgment !== undefined) {
+    const judgment = branch.judgment
+    lines.push(`研究结果（${judgment.verdict}）${judgment.prior ? `：旧判断「${judgment.prior}」` : ''}`)
+    lines.push(`证据：${judgment.evidence}`)
+    lines.push(`建议变化：${judgment.change}`)
+    if (judgment.unknown) lines.push(`仍未知：${judgment.unknown}`)
   }
   return lines.join('\n')
 }

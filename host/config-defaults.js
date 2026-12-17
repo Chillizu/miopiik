@@ -4,7 +4,7 @@
  * 三件事：
  *  1. DEFAULTS —— 全部内置默认值（host 侧 `?? DEFAULTS.key` 回退）；
  *  2. Config —— 手写的零依赖 schema，同时满足两套协议：
- *     - Cordis Standard Schema：`~standard.validate(config)` 把 5 个 volatile
+ *     - Cordis Standard Schema：`~standard.validate(config)` 把实时生效的 volatile
  *       字段解析成 cosmokit volatile 引用（`get()` + `Symbol.for('cosmokit.volatile.write')`），
  *       DSH 改 cordis.patch.yml 后由 loader 原位写入引用，插件免重启热生效；
  *     - DSH Settings：`uid/type/meta/dict/toJSON()` 结构与 schemastery 的
@@ -36,14 +36,17 @@ export const DEFAULTS = Object.freeze({
   inkModel: null,
   operatorModel: null,
   conversationCompile: true,
+  // 可选回答风格：默认关闭，不改写用户原有对话节奏。
+  conciseReplies: false,
   // 旧版自动提议开关：默认关；空闲只作为 L3 参考信号。
   proactiveIdle: false,
   proactiveIdleMs: 30 * 60 * 1000,
 })
 
-/** 设置页暴露的 5 个实时生效字段（DSH settings 服务按 volatile 自动识别）。 */
+/** 设置页暴露的实时生效字段（DSH settings 服务按 volatile 自动识别）。 */
 export const VOLATILE_KEYS = Object.freeze([
   'conversationCompile',
+  'conciseReplies',
   'operatorModel',
   'activeLoopCap',
   'operatorTimeoutMs',
@@ -53,6 +56,7 @@ export const VOLATILE_KEYS = Object.freeze([
 /** volatile 字段的一句话说明（host 的 Config 与 client 的控件共用，防漂移由测试保证）。 */
 export const VOLATILE_DOCS = Object.freeze([
   ['conversationCompile', '回合结束静默提炼结论与未结事项', 'boolean', true],
+  ['conciseReplies', '回答更简洁：先给判断、按需展开（默认关）', 'boolean', false],
   ['operatorModel', 'Operator 派发模型（provider/model；留空跟随会话）', 'string', null],
   ['activeLoopCap', '活跃未结事项上限', 'number', DEFAULTS.activeLoopCap],
   ['operatorTimeoutMs', 'Operator 任务超时阈值（毫秒）', 'number', DEFAULTS.operatorTimeoutMs],
@@ -182,7 +186,7 @@ function metaOf(schema) {
   return schema.meta ?? {}
 }
 
-/** 5 个实时生效字段的叶子 schema（volatile: true 与默认值都在 meta 里，随 toJSON 序列化）。 */
+/** 实时生效字段的叶子 schema（volatile: true 与默认值都在 meta 里，随 toJSON 序列化）。 */
 function volatileLeaf([key, , type, fallback]) {
   return makeSchema({
     type,

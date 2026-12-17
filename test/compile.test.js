@@ -113,6 +113,65 @@ test('编译失败可审计：降级时 why 里写明失败原因，不静默', 
   assert.match(note.claim, /复述前提/)
 })
 
+test('Ink 自己把核验结果写成研究判断，无需 Mind 回来补写', async () => {
+  let prompt = ''
+  const llm = {
+    stream(options) {
+      prompt = options.messages[0].content[0].text
+      return (async function* stream() {
+        yield {
+          type: 'text-delta',
+          text: JSON.stringify({
+            kind: 'preview',
+            claim: '现实现没有主动唤回路径',
+            question: '还要继续核对宿主调度吗？',
+            conf: 'high',
+            judgment: {
+              prior: '后台可能自动醒来',
+              evidence: 'engine 只定义了 idleSignal，没有启动它的调用',
+              change: '先不收紧主动触达',
+              unknown: '宿主侧的定时调用尚未查',
+              verdict: 'refuted',
+              refs: ['U-1'],
+            },
+          }),
+        }
+      })()
+    },
+  }
+  const branch = {
+    inquiry: { question: '会不会在用户沉默时主动唤回', decisionImpact: '决定是否收紧体验', revision: 2 },
+    inspection: { inquiryRevision: 2 },
+  }
+  const engine = {
+    sessionId: 'session-1',
+    state: { branches: new Map([['B-1', branch]]) },
+    recentUtterances: () => [{ id: 'U-1', text: '后台会不会主动找我？' }],
+  }
+  const note = await compileResult({
+    ctx: { get: (name) => (name === 'llm' ? llm : undefined) },
+    engine,
+    job: {
+      id: 'J-1',
+      loopId: 'L-1',
+      branchId: 'B-1',
+      mode: 'inspection',
+      state: 'done',
+      stopReason: 'completed',
+      contract: { goal: '只读核验主动唤回', deliverables: '证据', acceptance: '有出处', acceptanceSample: '位置', boundary: '只读', budget: '一次' },
+    },
+    resultText: 'engine 中只有 idleSignal 定义，没有调用。',
+    config: { inkModel: { provider: 'p', model: 'm' } },
+    warn: () => {},
+  })
+  assert.match(prompt, /Active research question/u)
+  assert.equal(note.inquiryJudgment.revision, 2)
+  assert.equal(note.inquiryJudgment.branch, 'B-1')
+  assert.equal(note.inquiryJudgment.verdict, 'refuted')
+  assert.equal(note.inquiryJudgment.evidence, 'engine 只定义了 idleSignal，没有启动它的调用')
+  assert.equal(note.inquiryJudgment.unknown, '宿主侧的定时调用尚未查')
+})
+
 test('MIO-63：失败任务带完整契约进入编译，绝不被当作完成或无事可说', async () => {
   let prompt = ''
   const llm = {

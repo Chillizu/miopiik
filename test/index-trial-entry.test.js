@@ -85,9 +85,19 @@ test('真实 index.apply 入口：一次 turn/end + 延迟 Ink 判定 -> 触发�
       type: 'user/message',
       data: { source: { kind: 'user' }, content: [{ type: 'text', text: '那就试试，先做个小样。' }] },
     })
-    await tick()
     const branchTool = registered.find((entry) => entry.name === 'ink_branch')
     assert.ok(branchTool !== undefined)
+    // 全量测试并行时，异步账本初始化可能慢于固定等待；轮询到工具真正可用。
+    let ready = false
+    for (let i = 0; i < 200 && !ready; i += 1) {
+      try {
+        await branchTool.execute({ action: 'list' }, { agent })
+        ready = true
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+    }
+    assert.equal(ready, true, 'Ink 运行时应在等待窗口内就绪')
     const opened = await branchTool.execute({
       action: 'open',
       label: 'L3 进度条试做',
@@ -104,7 +114,7 @@ test('真实 index.apply 入口：一次 turn/end + 延迟 Ink 判定 -> 触发�
       data: { message: { content: [{ type: 'text', text: '先尝试三个区块各有一个展开入口。' }] } },
     })
     handlers.get('session/event')?.[0]?.(agent.session, { type: 'turn/end', data: { turn: 1 } })
-    for (let i = 0; i < 20 && !streamStarted; i += 1) await tick()
+    for (let i = 0; i < 100 && !streamStarted; i += 1) await new Promise((resolve) => setTimeout(resolve, 10))
     assert.equal(streamStarted, true, 'Ink 对话编译应已启动')
     assert.deepEqual(modelRoutes, [selection], 'Ink 跟随当前会话的模型，而不是进程默认或创建时的模型')
     assert.match(modelInputs[0], /U-2｜assistant｜先尝试三个区块各有一个展开入口。/u)
@@ -112,7 +122,7 @@ test('真实 index.apply 入口：一次 turn/end + 延迟 Ink 判定 -> 触发�
 
     // 放开延迟的 Ink 判定：分支 verdict=try；同一个派发入口应被触发。
     releaseModel()
-    await tick(30)
+    await new Promise((resolve) => setTimeout(resolve, 80))
     assert.equal(activations.length, 1, 'Ink 判定落账后应启动一个 Operator')
     const ledger = join(dir, '.dsh/miopiik/sessions/session-1')
     const observation = JSON.parse((await readFile(join(ledger, 'observations.jsonl'), 'utf8')).split('\n')[0])
@@ -120,6 +130,6 @@ test('真实 index.apply 入口：一次 turn/end + 延迟 Ink 判定 -> 触发�
     assert.equal(observation.turn, 1)
     assert.match(await readFile(join(ledger, 'ink-context.jsonl'), 'utf8'), /那就试试，先做个小样。/)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })
   }
 })

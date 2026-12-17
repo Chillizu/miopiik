@@ -9,6 +9,7 @@
  * 解析不出来或没有东西可产时返回 null，不投降级预览（对话候选不值得打扰）。
  */
 import { resolveModel } from './compile.js'
+import { normalizeInquiry, normalizeJudgment } from './inquiry.js'
 
 export const LOOP_TYPES = Object.freeze([
   'unanswered-question',
@@ -19,31 +20,32 @@ export const LOOP_TYPES = Object.freeze([
   'forming-intent',
 ])
 
-const CONVERSATION_SYSTEM = `You are Ink, the middle layer of MiOpIIk. You are given your own continuous context: the recent dialogue between Mind (the conversational agent) and the user, pushed into it as it happens. You never talk to the user. Your job is to distill what this stretch of conversation actually produced, so it can be recorded in the ledger without interrupting the conversation.
+const CONVERSATION_SYSTEM = `You are Ink, MiOpIIk's quiet middle layer. You see the recent dialogue between Mind (the conversational agent) and the user; you never speak to the user. Most stretches contain nothing worth recording: empty arrays are the normal and preferred result. Distill only durable facts or genuinely open items for Mind, in the conversation's language, as terse ledger entries.
 
-Output STRICT JSON only, no prose, no markdown fences:
-{"claims":[{"claim":"<=60 chars","refs":["U-n"],"conf":"high"|"mid"|"low" (optional),"supersedes":"F-n or empty","status":"decided"|"evidence"|"suggestion"|"pending"|"constraint","reason":"why this status, one line" (optional)}],
-"loops":[{"type":"unanswered-question"|"awaiting-user"|"pending-option"|"promise"|"pending-dispatch"|"forming-intent","text":"one sentence","refs":["U-n"],"closureCondition":"what would close it"}],
+Output STRICT JSON only, no prose, no markdown fences. Include all keys (use [] / null / "" when empty):
+{"claims":[{"claim":"<=60 chars","refs":["U-n"],"conf":"high"|"mid"|"low" (optional),"supersedes":"F-n or empty","status":"decided"|"evidence"|"constraint","reason":"optional, one line"}],
+"loops":[{"type":"awaiting-user","text":"one sentence","refs":["U-n"],"closureCondition":"what would close it"}],
 "closedLoops":["L-n"],
-"question":"one question Mind can ask the user, in the language of the conversation",
-"workBranch":null OR {"label":"short name","summary":"what this branch is trying to resolve","premise":"why it exists","quotes":["verbatim U-n sentences"],"refs":["U-n"]},
+"question":"one question Mind may ask the user, or empty",
+"workBranch":null OR {"label":"short name","summary":"what this branch resolves","premise":"why it exists","quotes":["verbatim U-n sentences"],"refs":["U-n"]},
 "trial":null OR {"branch":"B-n","verdict":"defer"|"try","reason":"one line","refs":["U-n"],"contract":{"goal":"...","deliverables":"...","acceptance":"...","acceptanceSample":"...","boundary":"...","budget":"..."}},
-"inspection":null OR {"branch":"B-n","reason":"one line","refs":["U-n"],"materials":["one relative path already named in the dialogue"],"contract":{"goal":"...","deliverables":"...","acceptance":"...","acceptanceSample":"...","boundary":"read-only boundary","budget":"..."}}}
+"inspection":null OR {"branch":"B-n","reason":"one line","refs":["U-n"],"materials":["one relative path already named in the dialogue"],"contract":{"goal":"...","deliverables":"...","acceptance":"...","acceptanceSample":"...","boundary":"read-only boundary","budget":"..."}},
+"inquiry":null OR {"branch":"B-n or new when creating workBranch in this same output","question":"what is unknown","decisionImpact":"how current advice could change","refs":["U-n"],"materials":["optional paths explicitly named in the dialogue; omit to allow bounded read-only workspace search"],"scope":"...","stopWhen":"..."},
+"judgment":null OR {"branch":"B-n","prior":"previous advice","evidence":"what was observed","change":"how advice changes","unknown":"what remains unknown","verdict":"supported"|"refuted"|"inconclusive","refs":["U-n"]}}
 
 Rules:
-- Only record what the user stated or confirmed, or what Mind concluded with evidence in the conversation. Never invent facts or decisions.
-- Every claim and every loop MUST cite at least one U-n whose text supports it. Cite Mind's utterance if the conclusion originated with Mind. A user's question or consent to test supports the task, not a conclusion from the test. Items without a citation will be dropped.
-- A claim must be a conclusion that would change future judgment ("X is the case because Y"), not a summary of what was discussed, and not raw material.
-- A claim MAY carry "conf":"high"|"mid"|"low". conf is optional: omit it entirely unless you have a real confidence judgment, and never stamp a default conf on every claim. Mark a claim "conf":"low" only when you are genuinely unsure it holds — such a claim is put before the user for confirmation instead of being recorded silently.
-- Maximum 3 claims and 3 loops. Fewer is better. If nothing solid, return empty arrays.
-- Loops are things still hanging between the user and Mind: an unanswered question, something waiting for the user, an open option, a promise, a draft pending approval, a half-formed intent.
-- closedLoops lists ids ("L-n") of existing Active loops that appear answered or resolved in this stretch of dialogue.
-- Write claim/text in the language of the conversation.
-- WORK BRANCH: you may open at most one work branch when the conversation contains a concrete, independently actionable question that is not yet a task and needs its own thread. It must have a clear dialogue source (refs and verbatim quotes), a one-line goal, and must not duplicate an active branch. Ordinary chat, vague ideas, or an already covered branch -> workBranch null. Opening a branch only organizes the question; it does not authorize dispatch, reads, writes, or a trial.
-- PRESERVE MODALITY. Never promote a preference, option, proposal, or pending question into a decision. "I lean toward X" / "maybe X" / "还没想好" must stay suggestion or pending, with its reason and source; only an explicit settled decision may be "decided". Keep scope limitations verbatim: "only during replay", "only this page", "the existing project" must not be compressed into a bare pronoun such as "that line" or "it". If a limitation is lost, use status "constraint" and quote it.
-- Every claim's status must be one of decided | evidence | suggestion | pending | constraint. A suggestion/pending is not a fact; it becomes a pending option for the user, not a settled conclusion. If you omit the status, it is treated as suggestion; only an explicit decided/evidence entry may be recorded as settled.
-- INSPECTION: you may propose at most ONE read-only check without user saying "试试" when the conversation contains a concrete, bounded question that can be answered by reading an existing artifact/material already named in the dialogue. It must be read-only and limited to exactly one material explicitly named in the dialogue; put that relative path in inspection.materials (one item). Never modify files, run external actions, or expand into a build. If the question/scope is unclear, leave inspection null. A user asking for opinion or design is not an inspection. When the user asks to "check the current sample/artifact" and one existing material is named in the dialogue or the active branch context, that is a concrete inspection: emit it rather than doing the read in the foreground or waiting for a trial password. If no existing material can be identified, leave it null. Cite U-n.
-- TRIAL: you may see active intents (branches where Mind recorded "worth trying"). At most ONE trial judgment per response, only when an active intent exists. "defer" means keep discussing / wait; "try" only when the user explicitly agreed to a bounded trial in the listed utterances, and cite the user's U-n that proves it. If the intent has no complete contract, you may fill contract fields conservatively; never invent authorization. No active intent -> trial must be null.`
+- Cite before recording: every claim and loop must reference an existing U-n whose text supports it. Never invent facts, decisions, intent or evidence. Uncited items are dropped.
+- claims: at most 2, usually 0. Only a durable decision, constraint or evidence that changes future judgment — not progress, completed actions, implementation mechanics, suggestions/pending guesses or your own proposals. One short sentence each. Omit suggestions/pending entirely; they are not saved.
+- loops: the automatic compiler may emit at most 1, and only "awaiting-user" when the latest reply ended with a direct question to the user that is still unanswered. Cite that assistant U-n. Never emit forming-intent, promise, pending-option, unanswered-question or pending-dispatch here; assistant proposals, style notes and hypotheticals are not loops. Other loops require the explicit loop tool. When unsure: [].
+- closedLoops: ids of existing Active loops clearly answered in this stretch.
+- question: at most 1, only if the answer belongs to the user (preference, felt experience, accepting an irreversible result); make it concrete and state the tradeoff. Never ask the user to choose technical methods, reversible in-scope choices or discoverable facts.
+- workBranch: at most 1, only for a concrete, independently actionable question with a clear source, a one-line goal and verbatim quotes; never duplicate an active branch. Ordinary chat, vague ideas or an already covered branch -> null. Opening a branch authorizes nothing.
+- PRESERVE MODALITY: never promote "maybe / I lean / 还没想好" into a decision. Keep scope limits verbatim; a limitation belongs in a status "constraint" claim and must quote the source. Do not emit claims whose status is not explicitly decided/evidence.
+- inquiry: at most 1, when a concrete unknown could change current advice or unblock a decision and bounded read-only evidence inside the project can resolve it. Attach to an active branch, or "new" only with workBranch. Materials optional; omitting them allows read-only workspace search with read/glob/grep. Never write, run commands, use network/browsers/devices or build. Pure opinions, repeated answered questions or user-only questions -> null.
+- inspection: at most 1, only for a concrete bounded question answerable by reading one existing material already named in the dialogue. Read-only and limited to exactly that material; unclear scope or opinion requests -> null.
+- trial: at most 1, only when an active intent exists. "try" only with explicit user agreement, citing their U-n; otherwise "defer". Never invent authorization; fill missing contract fields conservatively.
+- judgment: only when an open inquiry has new evidence in this conversation or a returned result. State prior advice, observed evidence, how advice changes, what remains unknown and verdict; cite supporting U-n. This is not a task log: no evidence -> null; weak/conflicting evidence -> "inconclusive".
+- Terse always: one short sentence per entry; no mini-essays, procedure preamble, headings or bullets; never restate the whole conversation.`
 
 /** 从模型输出里抽 JSON（容忍代码围栏与前后废话）。 */
 export function parseConversationOutput(text, utterances = [], activeLoops = [], intents = []) {
@@ -88,22 +90,32 @@ export function parseConversationOutput(text, utterances = [], activeLoops = [],
       status: inferredStatus,
       reason: typeof raw?.reason === 'string' ? raw.reason.trim().slice(0, 160) : '',
     })
-    if (claims.length >= 3) break
+    if (claims.length >= 2) break
   }
 
   const loops = []
+  const utteranceById = new Map(
+    (Array.isArray(utterances) ? utterances : []).map((entry) => [String(entry?.id ?? ''), entry]),
+  )
   for (const raw of Array.isArray(data.loops) ? data.loops : []) {
     const loopText = typeof raw?.text === 'string' ? raw.text.trim() : ''
     const refs = cite(raw?.refs)
     if (loopText === '' || refs.length === 0) continue
-    if (!LOOP_TYPES.includes(raw?.type)) continue
+    // 自动编译只接受可核对的行为：回复里确实问了用户一个直接问题、还在等回答。
+    // 其他类型（尤其助手自己的设计提议形成的 forming-intent）只允许显式调用开环工具登记。
+    if (raw?.type !== 'awaiting-user') continue
+    const questionRef = refs.find((id) => {
+      const utterance = utteranceById.get(id)
+      return utterance?.role === 'assistant' && /[?？]/u.test(String(utterance.text ?? ''))
+    })
+    if (questionRef === undefined) continue
     loops.push({
-      type: raw.type,
+      type: 'awaiting-user',
       text: loopText.slice(0, 160),
-      pointer: refs[0],
+      pointer: questionRef,
       closureCondition: typeof raw?.closureCondition === 'string' ? raw.closureCondition.trim() : '',
     })
-    if (loops.length >= 3) break
+    if (loops.length >= 1) break
   }
 
   const knownLoopIds = new Set(
@@ -188,9 +200,12 @@ export function parseConversationOutput(text, utterances = [], activeLoops = [],
     }
   }
 
-  if (claims.length === 0 && loops.length === 0 && closedLoops.length === 0 && trial === null && inspection === null && workBranch === null) return null
+  const inquiry = normalizeInquiry(data.inquiry, { cite, branchIds: knownBranchIds, allowNew: workBranch !== null })
+  const judgment = normalizeJudgment(data.judgment, { cite, branchIds: knownBranchIds })
+
+  if (claims.length === 0 && loops.length === 0 && closedLoops.length === 0 && trial === null && inspection === null && workBranch === null && inquiry === null && judgment === null) return null
   const question = typeof data.question === 'string' && data.question.trim() !== '' ? data.question.trim() : ''
-  return { claims, loops, closedLoops, question, trial, inspection, workBranch }
+  return { claims, loops, closedLoops, question, trial, inspection, workBranch, inquiry, judgment }
 }
 
 /** 把候选组装成一条 note 输入（交给 engine.deliverNote）。 */
@@ -280,7 +295,7 @@ export async function compileConversation({ ctx, engine, config, warn, utterance
                 '## Active branches (you may choose a read-only inspection on one)',
                 branches.length === 0
                   ? '（无）'
-                  : branches.map((entry) => `- ${entry.branch}｜${entry.label}｜${entry.summary ?? ''}｜inspection=${entry.inspection === null || entry.inspection === undefined ? 'null' : 'present'}${entry.premise ? `｜premise=${entry.premise}` : ''}${Array.isArray(entry.quotes) && entry.quotes.length > 0 ? `｜quotes=${entry.quotes.join(' / ')}` : ''}`).join('\n'),
+                  : branches.map((entry) => `- ${entry.branch}｜${entry.label}｜${entry.summary ?? ''}｜inspection=${entry.inspection === null || entry.inspection === undefined ? 'null' : 'present'}${entry.inquiry ? `｜inquiry=${entry.inquiry.status}:${entry.inquiry.question}（${entry.inquiry.decisionImpact}）` : ''}${entry.judgment ? `｜judgment=${entry.judgment.evidence}→${entry.judgment.change}` : ''}${entry.premise ? `｜premise=${entry.premise}` : ''}${Array.isArray(entry.quotes) && entry.quotes.length > 0 ? `｜quotes=${entry.quotes.join(' / ')}` : ''}`).join('\n'),
                 ...(reminder === null ? [] : ['', reminder]),
               ].join('\n\n'),
             },

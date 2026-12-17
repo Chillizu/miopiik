@@ -66,6 +66,19 @@ test('L3 必达：suggestedClose 真的渲染成「看似已解」，并给闭�
   }
 })
 
+test('简洁回答是可选项：默认不注入风格上下文，开启 conciseReplies 才生效', async () => {
+  const ctx = await fixture()
+  try {
+    assert.equal(ctx.engine.styleContext(), '')
+    ctx.engine.config = { conciseReplies: true }
+    assert.match(ctx.engine.styleContext(), /像聊天不像写报告/u)
+    ctx.engine.config = { conciseReplies: false }
+    assert.equal(ctx.engine.styleContext(), '')
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
 test('试做门：已完成的 job 不再永久锁死分支；在跑的 job 仍会挡', async () => {
   const ctx = await fixture()
   try {

@@ -879,6 +879,42 @@ test('鱼骨：Mind 泳道——脊右分支左、菱形节点、悬停 label+re
   }
 })
 
+test('鱼骨：同一轮的多个开环记录合并为一个 Mind 菱形，原始流水仍保留每条', async () => {
+  const ctx = await fixture()
+  try {
+    await seedLedger(ctx)
+    await ctx.engine.addLoop({ text: '同轮第二条开环', type: 'awaiting-user' })
+    const snapshot = ctx.engine.backstageSnapshot()
+    assert.ok(snapshot.graph.mindEvents.filter((row) => row.kind === 'loop.add').length >= 2)
+    const load = loadViews({ snapshot })
+    const nodes = load.walk()
+    const diamonds = nodes.filter((node) => String(node.props?.['data-miopiik-mind-node'] ?? '').startsWith('loop.add:'))
+    assert.equal(diamonds.length, 1, '同一轮的多条开环只画一个聚合菱形')
+    assert.equal(diamonds[0].props['data-miopiik-mind-node'], 'loop.add:L-1')
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
+test('鱼骨：接出与接回弧只画在分支泳道口，不横穿主干文字', async () => {
+  const ctx = await fixture()
+  try {
+    await seedLedger(ctx)
+    const load = loadViews({ snapshot: ctx.engine.backstageSnapshot() })
+    const nodes = load.walk()
+    const lane = nodes.find((node) => node.props?.key === 'lanebase-B-1')
+    assert.ok(lane !== undefined)
+    const x = lane.props.x1
+    const forkline = nodes.find((node) => node.props?.key === 'forkline-B-1')
+    const backline = nodes.find((node) => node.props?.key === 'backline-B-1')
+    assert.ok(forkline !== undefined && backline !== undefined)
+    assert.ok(String(forkline.props.d).startsWith(`M ${x - 38},`), '接出弧从泳道口附近开始，不许从主干 x=96 横穿文字')
+    assert.ok(String(backline.props.d).startsWith(`M ${x - 6},`), '接回弧从泳道收口，不横穿主干文字')
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
 test('鱼骨：图例含「菱形=Mind 动作」，且图例在画布外不压任何事件节点', async () => {
   const ctx = await fixture()
   try {

@@ -46,7 +46,7 @@ export function renderDraftPrompt(input) {
     '- Produce the cheapest useful artifact: a sketch, a list, a few candidate answers — not a finished deliverable.',
     '- State every assumption you had to make, in one line each.',
     '- Do not ask the user anything and do not dispatch further work.',
-    '- Your final message is a short draft report: what you found, what you assumed, what is still open.',
+    '- Your final message is a short draft report: what you found, what you assumed, what is still open. Write it like a quick note to a colleague — outcome first, a few short paragraphs or bullets; no process diary, no restated prompt, no report scaffolding.',
   ].join('\n')
 }
 
@@ -76,7 +76,7 @@ export function renderContractPrompt(contract, branchSlice = null) {
     '- Start by producing the cheapest early shape (outline / plan / first screen) so it can be checked early.',
     '- Do not ask the user anything. If the contract is ambiguous, pick the reading the sample supports and say so in your final report.',
     '- If you need a fact the contract does not state, call ink_ask. It answers only by citation; if it escalates, proceed on your best reading and note the assumption.',
-    '- Your final message is the deliverable report: what you produced, where it is, how it meets each acceptance criterion, and what remains uncertain.',
-    '- If you settled a conclusion that should change future judgment, hand it back with ink_report (claim + evidence). One or two at most; it is a ledger, not a notepad.',
+    '- Your final message is a short handoff, not a long report: outcome first, where the artifact is, how each acceptance criterion is met, what remains uncertain. Evidence over narration; do not restate the contract or narrate every step, and use headings or bullets only when they genuinely help.',
+    '- If you settled a conclusion that should change future judgment, hand it back with ink_report (claim + evidence). One or two at most, one sentence each; it is a ledger, not a notepad.',
   ].join('\n')
 }

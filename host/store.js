@@ -55,6 +55,8 @@ function normalizeBranch(branch) {
     forkedFrom: branch?.forkedFrom ?? 'trunk',
     intent: branch?.intent ?? null,
     inspection: branch?.inspection ?? null,
+    inquiry: branch?.inquiry ?? null,
+    judgment: branch?.judgment ?? null,
     childMerges: Array.isArray(branch?.childMerges) ? [...branch.childMerges] : [],
     lateResults: Array.isArray(branch?.lateResults) ? [...branch.lateResults] : [],
     context: {
@@ -239,6 +241,28 @@ export function applyRecord(state, log, record) {
         branch.updatedAt = record.at
       } else if (record.op === 'inspection') {
         branch.inspection = record.inspection ?? null
+        branch.updatedAt = record.at
+      } else if (record.op === 'inquiry') {
+        branch.inquiry = record.inquiry ?? null
+        // 研究前提变了，旧结果不再适用；保留历史只在账本，不污染新的判断。
+        if (branch.judgment !== null && branch.judgment !== undefined && branch.judgment.revision !== branch.inquiry?.revision) {
+          branch.judgment = null
+        }
+        branch.updatedAt = record.at
+      } else if (record.op === 'inquiry-judgment') {
+        branch.judgment = record.judgment ?? null
+        branch.updatedAt = record.at
+      } else if (record.op === 'inquiry-observation') {
+        // 观测补丁只合并到当前研究问题上；旧账本没有 observation 时按空对象补齐。
+        if (branch.inquiry !== null && branch.inquiry !== undefined && typeof branch.inquiry === 'object') {
+          branch.inquiry = {
+            ...branch.inquiry,
+            observation: {
+              ...(branch.inquiry.observation ?? {}),
+              ...(record.patch ?? {}),
+            },
+          }
+        }
         branch.updatedAt = record.at
       } else if (record.op === 'attach-job') {
         if (!branch.jobs.includes(record.jobId)) branch.jobs.push(record.jobId)

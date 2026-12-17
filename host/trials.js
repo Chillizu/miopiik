@@ -7,7 +7,12 @@ async function dispatchDue({ agent, engine, operator }, readOnly) {
     try {
       const input = readOnly ? branch.inspection.contract : (branch.verdict?.contract ?? branch.intent.contract)
       const options = readOnly
-        ? { mode: 'inspection', readOnly: true, readOnlyMaterials: branch.inspection.materials }
+        ? {
+            mode: 'inspection',
+            readOnly: true,
+            readOnlyMaterials: branch.inspection.materials,
+            readOnlyScope: branch.inspection.scope === 'workspace' ? 'workspace' : 'materials',
+          }
         : {}
       const out = await operator.start({
         agent,
@@ -20,6 +25,12 @@ async function dispatchDue({ agent, engine, operator }, readOnly) {
       if (!readOnly && typeof engine.markTrialDispatched === 'function') {
         const evidence = typeof engine.latestUserSeq === 'function' ? `U-${engine.latestUserSeq()}` : null
         await engine.markTrialDispatched(branch.id, { evidence, jobId: out.jobId })
+      }
+      if (readOnly && out?.jobId !== undefined && typeof engine.markInquiryInspectionStarted === 'function') {
+        await engine.markInquiryInspectionStarted(branch.id, {
+          jobId: out.jobId,
+          revision: Number.isInteger(branch.inspection?.inquiryRevision) ? branch.inspection.inquiryRevision : null,
+        })
       }
       started.push({ branchId: branch.id, ...out })
     } catch (error) {

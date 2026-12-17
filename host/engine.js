@@ -10,7 +10,7 @@
  * 不做叙事、不编写答案、不向对话写内容。
  */
 
-import { realpathSync } from 'node:fs'
+import { realpathSync, readdirSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { resolve as resolvePath, sep } from 'node:path'
 
@@ -27,6 +27,7 @@ import { validateContract } from './contract.js'
 import { appendRecord, appendSharedFact, applyRecord, readSharedFactsSince } from './store.js'
 import { buildCandidateNote, compileConversation } from './converse.js'
 import { auditPage as pageAuditRows, collectAuditRows, collectMindRows } from './audit.js'
+import { inquiryContract, judgmentChangesAdvice, makeInquiryObservation, renderInquiryLine, sameInquiry } from './inquiry.js'
 
 /** 工具返回值必须是无损 JSON：去掉 undefined 之类的不可序列化字段。 */
 export function lossless(value) {
@@ -590,6 +591,19 @@ export class Engine {
   async applyInspection(inspection) {
     const branch = this.state.branches.get(inspection?.branch)
     if (branch === undefined || branch.status !== 'open') return null
+    // 研究问题已为当前修订建立核验时，对话编译顺手产出的旧式 inspection 不能覆盖它，
+    // 否则多材料范围会被单材料替换，界面也会显示错范围。
+    const currentInquiry = branch.inquiry ?? null
+    const existingInspection = branch.inspection ?? null
+    if (
+      currentInquiry !== null &&
+      existingInspection !== null &&
+      existingInspection.inquiryRevision !== undefined &&
+      existingInspection.inquiryRevision === currentInquiry.revision &&
+      inspection.inquiryRevision !== existingInspection.inquiryRevision
+    ) {
+      return null
+    }
     await this.enqueue(() =>
       appendRecord(this.store, 'branches', {
         op: 'inspection',
@@ -597,8 +611,11 @@ export class Engine {
         inspection: {
           reason: inspection.reason ?? '',
           refs: Array.isArray(inspection.refs) ? inspection.refs : [],
-          materials: Array.isArray(inspection.materials) ? inspection.materials.slice(0, 1) : [],
+          materials: Array.isArray(inspection.materials) ? inspection.materials.slice(0, 3) : [],
           contract: inspection.contract ?? null,
+          ...(typeof inspection.question === 'string' ? { question: inspection.question.slice(0, 160) } : {}),
+          ...(Number.isInteger(inspection.inquiryRevision) ? { inquiryRevision: inspection.inquiryRevision } : {}),
+          ...(inspection.scope === 'workspace' ? { scope: 'workspace' } : {}),
           at: this.now(),
         },
         at: this.now(),
@@ -613,6 +630,207 @@ export class Engine {
       }
     }
     return updated
+  }
+
+  /**
+   * 记下一条研究问题。真正读材料仍复用现有只读核验：单份、用户原话授权、
+   * 工具受限；有材料也不自动升级成写入/命令/联网/真实设备动作。
+   */
+  async applyInquiry(inquiry) {
+    if (inquiry === null || typeof inquiry !== 'object') return null
+    const branch = this.state.branches.get(inquiry?.branch)
+    if (branch === undefined || branch.status !== 'open') return null
+    const question = typeof inquiry.question === 'string' ? inquiry.question.trim().slice(0, 160) : ''
+    const decisionImpact = typeof inquiry.decisionImpact === 'string' ? inquiry.decisionImpact.trim().slice(0, 160) : ''
+    const refs = Array.isArray(inquiry.refs) ? inquiry.refs.filter((ref) => typeof ref === 'string' && ref.trim() !== '').slice(0, 4) : []
+    if (question === '' || refs.length === 0) return null
+    const effectiveImpact = decisionImpact || '可能改变当前判断'
+    const materials = []
+    for (const value of Array.isArray(inquiry.materials) ? inquiry.materials : []) {
+      const material = typeof value === 'string' ? value.trim().slice(0, 300) : ''
+      if (material !== '' && !materials.includes(material)) materials.push(material)
+      if (materials.length >= 3) break
+    }
+    const existing = branch.inquiry ?? null
+    const same = existing !== null && sameInquiry(existing, { question })
+    // 不同分支各自保留一个研究题即可并行推进，不要求先合并或关闭别的分支。
+    const at = this.now()
+    const scope = typeof inquiry.scope === 'string' ? inquiry.scope.trim().slice(0, 160) : ''
+    const stopWhen = typeof inquiry.stopWhen === 'string' ? inquiry.stopWhen.trim().slice(0, 160) : ''
+    // 只有判断影响、出处、材料或停止条件真的变了，才算新前提；换一种说法不该让证据失效。
+    const premiseChanged =
+      !same ||
+      existing.decisionImpact !== effectiveImpact ||
+      JSON.stringify(existing.refs ?? []) !== JSON.stringify(refs) ||
+      JSON.stringify(existing.materials ?? []) !== JSON.stringify(materials) ||
+      (existing.scope ?? '') !== scope ||
+      (existing.stopWhen ?? '') !== stopWhen
+    if (same && !premiseChanged) {
+      if (existing.question === question) return branch
+      // 仅更新问题表述：保留修订号、结果与已有核验，不重新派发。
+      await this.enqueue(() =>
+        appendRecord(this.store, 'branches', {
+          op: 'inquiry',
+          branchId: branch.id,
+          inquiry: { ...existing, question, at },
+          at,
+        }),
+      )
+      return this.state.branches.get(branch.id)
+    }
+    const revision = existing === null ? 1 : (existing.revision ?? 1) + 1
+    // 逐份校验：只有用户在对话里点名（且落在工作区内）的材料才进入核验；
+    // 没点名的材料保持未知，不会因为同组里有一份合法材料就顺带获得授权。
+    const authorized = materials.filter((material) => this.resolveInspectionMaterial({ branchId: branch.id, material }) !== null)
+    const hasInspectionJob = [...this.state.jobs.values()].some((job) => job.branchId === branch.id && job.mode === 'inspection')
+    const workspaceResearch = materials.length === 0
+    const willInspect = (workspaceResearch || authorized.length > 0) && !hasInspectionJob
+    const record = {
+      question,
+      decisionImpact: effectiveImpact,
+      refs,
+      materials,
+      scope,
+      stopWhen,
+      status: 'open',
+      revision,
+      observation: makeInquiryObservation({
+        recordedAt: at,
+        materialsAuthorized: authorized.length,
+        inspectionAuthorized: willInspect,
+        origin: inquiry.origin === 'ink-compile' ? 'ink-compile' : 'mind',
+      }),
+      at,
+    }
+    await this.enqueue(() => appendRecord(this.store, 'branches', { op: 'inquiry', branchId: branch.id, inquiry: record, at }))
+    try {
+      this.debugRecord('inquiry-plan', JSON.stringify({ branch: branch.id, revision, question, materials, authorized }))
+    } catch {
+      // 旁路记录失败不影响问题落账。
+    }
+    const updated = this.state.branches.get(branch.id)
+    if (updated !== undefined && updated !== null && willInspect) {
+      const applied = await this.applyInspection({
+        branch: branch.id,
+        reason: `研究：${effectiveImpact}`,
+        refs,
+        materials: authorized,
+        contract: inquiryContract(record),
+        question,
+        inquiryRevision: revision,
+        ...(workspaceResearch ? { scope: 'workspace' } : {}),
+      })
+      if (applied === null) {
+        // 极端竞态下核验没能建立：把观测里的“已授权”改为事实上的 false。
+        await this.recordInquiryObservation(branch.id, { inspectionAuthorized: false })
+      }
+    }
+    return this.state.branches.get(branch.id)
+  }
+
+  /** 收到研究结果：只记「旧判断 → 证据 → 建议变化 → 仍未知」，不自动改事实。 */
+  async applyInquiryJudgment(judgment) {
+    if (judgment === null || typeof judgment !== 'object') return null
+    const branch = this.state.branches.get(judgment?.branch)
+    if (branch === undefined || branch.status !== 'open') return null
+    const inquiry = branch.inquiry
+    if (inquiry === null || inquiry === undefined || inquiry.status === 'closed') return null
+    if (Number.isInteger(judgment.revision) && judgment.revision !== inquiry.revision) return null
+    const refs = Array.isArray(judgment.refs) ? judgment.refs.filter((ref) => typeof ref === 'string' && ref.trim() !== '').slice(0, 4) : []
+    const evidence = typeof judgment.evidence === 'string' ? judgment.evidence.trim().slice(0, 240) : ''
+    const change = typeof judgment.change === 'string' ? judgment.change.trim().slice(0, 240) : ''
+    if (refs.length === 0 || evidence === '' || change === '') return null
+    const at = this.now()
+    const prior = typeof judgment.prior === 'string' ? judgment.prior.trim().slice(0, 200) : ''
+    const record = {
+      prior,
+      evidence,
+      change,
+      unknown: typeof judgment.unknown === 'string' ? judgment.unknown.trim().slice(0, 200) : '',
+      verdict: ['supported', 'refuted', 'inconclusive'].includes(judgment.verdict) ? judgment.verdict : 'inconclusive',
+      refs,
+      revision: inquiry.revision,
+      acknowledged: false,
+      observation: {
+        adviceChanged: judgmentChangesAdvice({ prior, change }),
+        inquiryToJudgmentMs: Number.isFinite(inquiry?.observation?.recordedAt ?? inquiry?.at)
+          ? Math.max(0, at - (inquiry?.observation?.recordedAt ?? inquiry.at))
+          : null,
+      },
+      at,
+    }
+    const previous = branch.judgment
+    if (
+      previous !== null && previous !== undefined &&
+      previous.revision === record.revision &&
+      previous.evidence === record.evidence &&
+      previous.change === record.change &&
+      previous.verdict === record.verdict
+    ) {
+      return branch
+    }
+    await this.enqueue(() => appendRecord(this.store, 'branches', { op: 'inquiry-judgment', branchId: branch.id, judgment: record, at: record.at }))
+    await this.enqueue(() =>
+      appendRecord(this.store, 'branches', {
+        op: 'inquiry',
+        branchId: branch.id,
+        inquiry: { ...inquiry, status: 'judged', at: record.at },
+        at: record.at,
+      }),
+    )
+    return this.state.branches.get(branch.id)
+  }
+
+  /** 把核验观测回填到研究问题记录（旧账本没有 observation 时按空对象合并）。 */
+  async recordInquiryObservation(branchId, patch) {
+    const branch = this.state.branches.get(branchId)
+    if (branch === undefined || branch.inquiry === null || branch.inquiry === undefined) return null
+    const at = this.now()
+    await this.enqueue(() =>
+      appendRecord(this.store, 'branches', {
+        op: 'inquiry-observation',
+        branchId,
+        patch: patch ?? {},
+        at,
+      }),
+    )
+    return this.state.branches.get(branchId)
+  }
+
+  /** 只读核验任务真正启动后回填：是否启动与从问题落账起的耗时。 */
+  async markInquiryInspectionStarted(branchId, { at = this.now(), jobId = null, revision = null } = {}) {
+    const branch = this.state.branches.get(branchId)
+    const inquiry = branch?.inquiry
+    if (inquiry === null || inquiry === undefined || typeof inquiry !== 'object') return null
+    // 迟到的旧修订核验启动不能记到当前问题头上。
+    if (Number.isInteger(revision) && revision !== inquiry.revision) return null
+    const observation = inquiry.observation ?? {}
+    const recordedAt = Number.isFinite(observation.recordedAt)
+      ? observation.recordedAt
+      : Number.isFinite(inquiry.at) ? inquiry.at : null
+    return this.recordInquiryObservation(branchId, {
+      inspectionStarted: true,
+      ...(jobId === null || jobId === undefined ? {} : { inspectionJobId: String(jobId) }),
+      inquiryToInspectionStartMs: recordedAt === null ? null : Math.max(0, at - recordedAt),
+    })
+  }
+
+  /** Mind 已在回复或判断里消化过这份研究结果；之后只在分支详情里看全文，不反复占 L3。 */
+  async acknowledgeInquiryJudgment(branchId) {
+    const branch = this.state.branches.get(branchId)
+    if (branch === undefined || branch.status !== 'open') return null
+    const judgment = branch.judgment
+    if (judgment === null || judgment === undefined || judgment.acknowledged === true) return branch
+    const at = this.now()
+    await this.enqueue(() =>
+      appendRecord(this.store, 'branches', {
+        op: 'inquiry-judgment',
+        branchId,
+        judgment: { ...judgment, acknowledged: true, acknowledgedAt: at },
+        at,
+      }),
+    )
+    return this.state.branches.get(branchId)
   }
 
   /** Ink 对活跃意图的明确判断；最多一条，挂到分支上，不发新的通知。 */
@@ -649,22 +867,32 @@ export class Engine {
     if (parsed.trial !== null && typeof parsed.trial === 'object') {
       await this.applyTrialVerdict(parsed.trial)
     }
+    let createdBranch = null
+    if (parsed.workBranch !== null && typeof parsed.workBranch === 'object') {
+      createdBranch = await this.createBranchFromCompile(parsed.workBranch)
+    }
+    if (parsed.inquiry !== null && typeof parsed.inquiry === 'object') {
+      const inquiry = parsed.inquiry.branch === 'new'
+        ? { ...parsed.inquiry, branch: createdBranch?.id ?? '', origin: 'ink-compile' }
+        : { ...parsed.inquiry, origin: 'ink-compile' }
+      if (inquiry.branch !== '') await this.applyInquiry(inquiry)
+    }
+    if (parsed.judgment !== null && typeof parsed.judgment === 'object') {
+      await this.applyInquiryJudgment(parsed.judgment)
+    }
     if (parsed.inspection !== null && typeof parsed.inspection === 'object') {
       await this.applyInspection(parsed.inspection)
-    }
-    if (parsed.workBranch !== null && typeof parsed.workBranch === 'object') {
-      await this.createBranchFromCompile(parsed.workBranch)
     }
     // 低置信闸门只作用于 claims：拿不准的结论改投收件箱，一条都不静默结算；loops / closedLoops 路径不变。
     const gated = []
     const settled = []
-    const deferred = []
     for (const entry of parsed.claims ?? []) {
       const status = ['decided', 'evidence', 'suggestion', 'pending', 'constraint'].includes(entry?.status)
         ? entry.status
         : 'suggestion'
       // 缺省/未知状态 = 待确认，不静默落成已定结论。
-      if (status === 'suggestion' || status === 'pending') deferred.push(entry)
+      // 待确认/建议只留在对话里，不自动长成开环或事实；用户明确要求时再由 Mind 显式登记。
+      if (status === 'suggestion' || status === 'pending') continue
       else if (entry?.conf === 'low') gated.push(entry)
       else settled.push(entry)
     }
@@ -697,21 +925,10 @@ export class Engine {
         scope: 'session',
       })
     }
-    for (const entry of deferred) {
-      const text = String(entry.claim ?? '').trim()
-      if (text === '') continue
-      const active = this.listLoops().filter((loop) => loop.status === 'active')
-      if (active.some((existing) => similarity(text, existing.text) >= 0.6)) continue
-      await this.addLoop({
-        text,
-        type: entry.status === 'pending' ? 'pending-option' : 'forming-intent',
-        pointer: Array.isArray(entry.refs) && entry.refs.length > 0 ? entry.refs[0] : null,
-        closureCondition: '用户明确表态后再落为已定结论或执行',
-      })
-    }
     for (const entry of parsed.loops ?? []) {
+      if (entry.type !== 'awaiting-user') continue
       const active = this.listLoops().filter((loop) => loop.status === 'active')
-      const duplicate = active.some((existing) => similarity(entry.text, existing.text) >= 0.6)
+      const duplicate = active.some((existing) => similarity(entry.text, existing.text) >= 0.5)
       if (duplicate) continue
       await this.addLoop({
         text: entry.text,
@@ -736,6 +953,9 @@ export class Engine {
     if (!hasSettled && parsed.trial !== null && typeof parsed.trial === 'object') return null
     if (!hasSettled && parsed.inspection !== null && typeof parsed.inspection === 'object') return null
     if (!hasSettled && parsed.workBranch !== null && typeof parsed.workBranch === 'object') return null
+    if (!hasSettled && parsed.inquiry !== null && typeof parsed.inquiry === 'object') return null
+    if (!hasSettled && parsed.judgment !== null && typeof parsed.judgment === 'object') return null
+    if (settled.length === 0 && gated.length === 0 && (parsed.loops ?? []).length === 0 && (parsed.closedLoops ?? []).length === 0) return null
     const candidate = buildCandidateNote({ ...parsed, claims: settled })
     return this.deliverNote({
       ...candidate,
@@ -788,6 +1008,8 @@ export class Engine {
         summary: branch.summary,
         intent: branch.intent ?? null,
         inspection: branch.inspection ?? null,
+        inquiry: branch.inquiry ?? null,
+        judgment: branch.judgment ?? null,
         agreed: branch.intent?.agreed === true,
         premise: branch.context?.premise ?? '',
         quotes: Array.isArray(branch.context?.quotes) ? branch.context.quotes.slice(-4) : [],
@@ -1533,6 +1755,9 @@ export class Engine {
             premise: branch.context?.premise ?? '',
             quotes: branch.context?.quotes ?? [],
             facts: branch.context?.facts ?? [],
+            inquiry: branch.inquiry ?? null,
+            judgment: branch.judgment ?? null,
+            inspection: branch.inspection ?? null,
             jobs: jobs.map((job) => ({
               id: job.id,
               label: job.label,
@@ -2498,8 +2723,10 @@ export class Engine {
       return matches.map((value) => value.replace(/[),.;:]+$/u, ''))
     }
     const allowed = new Set()
+    const namedBasenames = new Set()
     for (const text of texts) {
       for (const candidate of extract(text)) {
+        namedBasenames.add(candidate.split('/').pop())
         try {
           const actual = realpathSync(resolvePath(root, candidate))
           if (actual === root || actual.startsWith(`${root}${sep}`)) allowed.add(actual)
@@ -2508,10 +2735,44 @@ export class Engine {
         }
       }
     }
+    // 用户只说了文件名时，仅当工作区内该文件名唯一且路径仍在工作区，才按这个名字授权；
+    // 重名、越界或用户没说过的基名一律不授权，避免把“提到了一个名字”放大成任意文件读取。
+    const uniqueBasename = (basename) => {
+      const stack = [{ dir: root, depth: 0 }]
+      const skip = new Set(['.git', 'node_modules', '.dsh', '.playwright-mcp', 'dist', 'coverage'])
+      const found = []
+      while (stack.length > 0 && found.length <= 1) {
+        const { dir, depth } = stack.pop()
+        if (depth > 4) continue
+        let entries
+        try { entries = readdirSync(dir, { withFileTypes: true }) } catch { continue }
+        for (const entry of entries) {
+          if (entry.isDirectory()) {
+            if (!skip.has(entry.name)) stack.push({ dir: resolvePath(dir, entry.name), depth: depth + 1 })
+          } else if (entry.name === basename) {
+            try {
+              const actual = realpathSync(resolvePath(dir, entry.name))
+              if (actual === root || actual.startsWith(`${root}${sep}`)) found.push(actual)
+            } catch {
+              // 不存在或不可解析的文件不算授权。
+            }
+          }
+        }
+      }
+      return found.length === 1 ? found[0] : null
+    }
     let actual
-    try { actual = realpathSync(resolvePath(root, String(material))) } catch { return null }
-    if (actual !== root && !actual.startsWith(`${root}${sep}`)) return null
-    return allowed.has(actual) ? actual : null
+    try { actual = realpathSync(resolvePath(root, String(material))) } catch { actual = null }
+    if (actual !== null) {
+      if (actual === root || !actual.startsWith(`${root}${sep}`)) return null
+      if (allowed.has(actual)) return actual
+    }
+    const basename = String(material).split('/').pop()
+    if (namedBasenames.has(basename)) {
+      const named = uniqueBasename(basename)
+      if (named !== null && (actual === null || named === actual)) return named
+    }
+    return null
   }
 
   dueInspections() {
@@ -2526,7 +2787,8 @@ export class Engine {
       if (!Array.isArray(inspection.refs) || inspection.refs.length === 0) return false
       // 只认本次检查所依赖的最新用户原话；用户下一句改口/转题后，旧 inspection 失效。
       if (!inspection.refs.includes(`U-${latestUserSeq}`) || latestUserSeq === 0) return false
-      if (!Array.isArray(inspection.materials) || inspection.materials.length !== 1) return false
+      const workspaceScope = inspection.scope === 'workspace'
+      if (!Array.isArray(inspection.materials) || inspection.materials.length > 3 || (!workspaceScope && inspection.materials.length < 1)) return false
       // 一个分支只跑一次同类的主动核验，避免每轮重复开任务。
       return !jobs.some((job) => job.branchId === branch.id && job.mode === 'inspection')
     })
@@ -3117,6 +3379,21 @@ export class Engine {
       const suffix = suggested.length > shown.length ? ` 等 ${suggested.length} 条` : ''
       lines.push(`[简报] 看似已解：${shown.map((loop) => `${loop.id}「${this.shortLabel(loop.text, 16)}」`).join('、')}${suffix}；确认后 ink_loops close 或 drop`)
     }
+    const latestUserSeq = this.latestUserSeq()
+    const research = [...this.state.branches.values()].find((branch) => {
+      if (branch.status !== 'open' || branch.inquiry === null || branch.inquiry === undefined) return false
+      if (!['open', 'judged'].includes(branch.inquiry.status)) return false
+      const judgment = branch.judgment
+      if (judgment !== null && judgment !== undefined && judgment.revision === branch.inquiry.revision) {
+        return judgment.acknowledged !== true
+      }
+      // 无结果的开放问题只在仍与当前原话相关时出现；用户换话题后留在分支里，不追着刷屏。
+      return Array.isArray(branch.inquiry.refs) && branch.inquiry.refs.includes(`U-${latestUserSeq}`)
+    })
+    if (research !== undefined) {
+      const line = renderInquiryLine(research)
+      if (line !== '') lines.push(this.shortLabel(line, 132))
+    }
 
     // 先看可接回对话的结果，再看动作与分支状态。Mind 可以决定何时打开或缓读。
     let briefChars = 0
@@ -3193,6 +3470,9 @@ export class Engine {
           question: entry.item.question,
         })),
         jobs: this.liveJobs().slice(0, 5),
+        inquiries: [...this.state.branches.values()]
+          .filter((branch) => branch.status === 'open' && branch.inquiry !== null && branch.inquiry !== undefined)
+          .map((branch) => ({ branch: branch.id, ...branch.inquiry, judgment: branch.judgment ?? null })),
       },
     }
   }
@@ -3206,6 +3486,7 @@ export class Engine {
       day: this.dayAt(this.now()),
       idleBucket: this.idleSignal()?.bucket ?? null,
       jobsBucket: this.l3JobsBucket(),
+      userSeq: this.latestUserSeq(),
     }
     return this.l3Prepared
   }
@@ -3216,17 +3497,19 @@ export class Engine {
     const day = this.dayAt(this.now())
     const idleBucket = this.idleSignal()?.bucket ?? null
     const jobsBucket = this.l3JobsBucket()
+    const userSeq = this.latestUserSeq()
     if (
       this.l3Prepared !== null &&
       this.l3Prepared.version === version &&
       this.l3Prepared.day === day &&
       (this.l3Prepared.idleBucket ?? null) === idleBucket &&
-      (this.l3Prepared.jobsBucket ?? null) === jobsBucket
+      (this.l3Prepared.jobsBucket ?? null) === jobsBucket &&
+      (this.l3Prepared.userSeq ?? 0) === userSeq
     ) {
       return this.l3Prepared
     }
     const fresh = this.renderL3()
-    this.l3Prepared = { ...fresh, version, day, idleBucket: this.idleSignal()?.bucket ?? null, jobsBucket }
+    this.l3Prepared = { ...fresh, version, day, idleBucket: this.idleSignal()?.bucket ?? null, jobsBucket, userSeq }
     return this.l3Prepared
   }
 
@@ -3239,6 +3522,24 @@ export class Engine {
     const snapshot = this.l3Snapshot()
     // prompt.js 每轮注入的就是这一版；「所见」页面读注入版本，不读当前后台。
     this.l3Injected = snapshot
+    // 结果一旦真正注入 L3，就视为已送达 Mind；不再要求 Mind 额外调工具确认。
+    const surfaced = [...this.state.branches.values()].find(
+      (branch) => branch.status === 'open' && branch.judgment !== null && branch.judgment !== undefined && branch.judgment.revision === branch.inquiry?.revision && branch.judgment.acknowledged !== true && renderInquiryLine(branch) !== '',
+    )
+    if (surfaced !== undefined && this._autoAckingJudgment !== surfaced.id) {
+      this._autoAckingJudgment = surfaced.id
+      void this.acknowledgeInquiryJudgment(surfaced.id)
+        .catch(() => undefined)
+        .finally(() => {
+          if (this._autoAckingJudgment === surfaced.id) this._autoAckingJudgment = null
+        })
+    }
     return snapshot.text
+  }
+
+  /** 可选简洁回答风格（由插件设置 conciseReplies 显式开启）。 */
+  styleContext() {
+    if (readConfig(this.config, 'conciseReplies') !== true) return ''
+    return '## 回答风格（可选）\n先接住眼前的话，像聊天不像写报告；够说清就停，不默认铺标题、分节、总结或长清单。Markdown 与紧凑 IUI 按内容自然用，组件细节不在正文复述，只有用户要细节时才展开。'
   }
 }

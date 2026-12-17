@@ -13,18 +13,21 @@ function clip(text, max = 26) {
 }
 
 const COMPILE_SYSTEM = `You are Ink, the backstage compiler of MiOpIIk.
-You receive the final report of a background Operator, the contract it was given, and Mind's recent statements to the user.
-Compile the result into ONE note for Mind, the conversational agent. Mind never sees the raw report.
+You receive a background Operator's final report, the contract it worked under, Mind's recent statements to the user, and (when present) the active research question. Mind never sees the raw report. Compile it into ONE terse handoff note for a busy colleague.
+
 Output STRICT JSON only, no prose, no markdown fences:
-{"kind":"preview"|"absorb","claim":"<=40 chars, concrete, no jargon","question":"a question Mind can ask the user, or empty","conf":"low"|"mid"|"high","detail":"the evidence that matters, <=120 chars","contradicts":true|false,"contradictStatement":"exact words Mind said that this report contradicts, or empty","contradictsUtterance":"U-n of the contradicted statement if listed, else empty"}
+{"kind":"preview"|"absorb","claim":"<=40 chars, concrete, no jargon","question":"one question Mind can ask the user, or empty","conf":"low"|"mid"|"high","detail":"only the evidence that matters, <=120 chars","contradicts":true|false,"contradictStatement":"exact words Mind said that this report contradicts, or empty","contradictsUtterance":"U-n of the contradicted statement if listed, else empty","judgment":null OR {"prior":"Mind's previous advice","evidence":"what the report actually observed","change":"how the advice changes","unknown":"what remains unknown","verdict":"supported"|"refuted"|"inconclusive","refs":["U-n"]}}
+
 Rules:
-- kind="preview" only when the report changes what the user or Mind should do next, or answers something still open. Otherwise "absorb".
-- claim states what changed, not what was done. No "I completed" phrasing.
-- question must be answerable by the user in one sentence.
-- Never invent facts that are not in the report. If unsure, lower conf.
-- The task outcome is authoritative. If it says failed/timeout/stalled, kind MUST be "preview" (never "absorb"), the claim must say the task did not finish and why, and a partial output must be described as partial. Never present unfinished work as completed.
-- Set contradicts=true ONLY when the report directly contradicts something Mind said to the user (quote it verbatim, and name its U-n when listed). Mind decides later whether and when to correct; your job is to make the conflict visible.
-- The listed statements may be old. An old statement contradicted by new evidence is exactly what this field exists for.`
+- Default to "absorb". Use "preview" only when the result changes what the user or Mind should do next, or answers something still open. When in doubt, absorb.
+- claim states what changed or what was found, not what was done; no "I completed" phrasing, no report tone.
+- detail: short, concrete evidence only; do not copy or summarize the whole report.
+- question: optional; only if the user can answer it in one sentence; otherwise empty.
+- Never invent facts not in the report; lower conf when unsure.
+- Outcome is authoritative. If the task failed, timed out or stalled, kind MUST be "preview", claim must say it did not finish and why, and partial output must be called partial. Never present unfinished work as completed.
+- contradicts=true ONLY when the report directly contradicts something Mind told the user: quote it verbatim and cite its U-n when listed. Old statements may be contradicted by new evidence.
+- judgment only when an "Active research question" section is present, the task completed, and the report gives relevant evidence. State the prior advice, observed evidence, how advice changes now, what remains unknown, and verdict; cite supporting U-n. Never invent evidence or overstate inconclusive results. Otherwise judgment MUST be null.
+- Terse one-line fields; no headings, bullet lists or process narration.`
 
 /** 任务终态：只有 done 算完成；failed/timeout/stalled 都有一个要报给 Mind 的原因。 */
 export function taskOutcome(job) {
@@ -56,7 +59,7 @@ function contractBlock(job) {
 }
 
 /** 从模型输出里抽 JSON（容忍代码围栏与前后废话）。 */
-export function parseCompileOutput(text) {
+export function parseCompileOutput(text, context = null) {
   if (typeof text !== 'string' || text.trim() === '') return null
   const cleaned = text.replace(/```[a-zA-Z]*/gu, '```')
   const start = cleaned.indexOf('{')
@@ -80,6 +83,25 @@ export function parseCompileOutput(text) {
     contradicts && typeof data.contradictStatement === 'string' ? data.contradictStatement.trim() : ''
   const contradictsUtterance =
     contradicts && typeof data.contradictsUtterance === 'string' ? data.contradictsUtterance.trim() : ''
+  let judgment = null
+  if (context !== null && context !== undefined && context.inquiry !== undefined && context.inquiry !== null && data.judgment !== null && typeof data.judgment === 'object') {
+    const evidence = typeof data.judgment.evidence === 'string' ? data.judgment.evidence.trim().slice(0, 240) : ''
+    const change = typeof data.judgment.change === 'string' ? data.judgment.change.trim().slice(0, 240) : ''
+    if (evidence !== '' && change !== '') {
+      const known = new Set((Array.isArray(context.utterances) ? context.utterances : []).map((entry) => entry?.id).filter((id) => typeof id === 'string'))
+      const cited = (Array.isArray(data.judgment.refs) ? data.judgment.refs : []).map((ref) => String(ref)).filter((ref) => known.has(ref)).slice(0, 4)
+      judgment = {
+        branch: context.job?.branchId ?? null,
+        prior: typeof data.judgment.prior === 'string' ? data.judgment.prior.trim().slice(0, 200) : '',
+        evidence,
+        change,
+        unknown: typeof data.judgment.unknown === 'string' ? data.judgment.unknown.trim().slice(0, 200) : '',
+        verdict: ['supported', 'refuted', 'inconclusive'].includes(data.judgment.verdict) ? data.judgment.verdict : 'inconclusive',
+        refs: cited.length > 0 ? cited : [context.job?.id ?? context.inquiry.revision],
+        revision: context.inquiry.revision,
+      }
+    }
+  }
   return {
     kind,
     claim,
@@ -89,6 +111,7 @@ export function parseCompileOutput(text) {
     contradicts,
     contradictStatement,
     contradictsUtterance,
+    ...(context === null || context === undefined ? {} : { judgment }),
   }
 }
 
@@ -163,6 +186,12 @@ export async function compileResult({ ctx, engine, job, resultText, config, warn
     return fallbackPreview(job, claim, outcome.failed ? '要不要看部分结果，或重试？' : '要不要看原始结果？', text)
   }
   const utterances = engine?.relevantUtterances?.(`${job.contract?.goal ?? job.label}\n${text}`, { recent: 4, similar: 4 }) ?? []
+  const branch = typeof job?.branchId === 'string' ? engine?.state?.branches?.get(job.branchId) : undefined
+  const inquiry = job?.mode === 'inspection' && branch?.inquiry !== null && branch?.inquiry !== undefined &&
+    (branch.inspection?.inquiryRevision === undefined || branch.inspection.inquiryRevision === branch.inquiry.revision)
+    ? branch.inquiry
+    : null
+  const compileContext = { inquiry, job, utterances }
 
   const ask = async (reminder) => {
     let out = ''
@@ -190,6 +219,7 @@ export async function compileResult({ ctx, engine, job, resultText, config, warn
                     .join('\n') || '（无）'
                 }`,
                 `## Operator report (raw)\n${text.slice(0, 12000)}`,
+                ...(inquiry === null ? [] : [`## Active research question\nquestion: ${inquiry.question}\ndecisionImpact: ${inquiry.decisionImpact}\nrevision: ${inquiry.revision}`]),
                 ...(reminder === null ? [] : ['', reminder]),
               ].join('\n\n'),
             },
@@ -221,13 +251,13 @@ export async function compileResult({ ctx, engine, job, resultText, config, warn
     warn?.(`Ink 编译调用失败：${failure}`)
   }
 
-  let parsed = parseCompileOutput(output)
+  let parsed = parseCompileOutput(output, compileContext)
   if (parsed === null && failure === null) {
     // 一次重试：模型偶尔会加解说或代码围栏，明确要它只吐 JSON。
     failure = `parse(len=${String(output).length}):${String(output).slice(0, 60)}`
     try {
       output = await ask('上一次的输出不是可直接解析的 JSON。只输出那一个 JSON 对象，不要任何其他文字。')
-      parsed = parseCompileOutput(output)
+      parsed = parseCompileOutput(output, compileContext)
       if (parsed !== null) failure = null
     } catch (error) {
       failure = `retry:${String(error?.message ?? error).slice(0, 60)}`
@@ -254,6 +284,7 @@ export async function compileResult({ ctx, engine, job, resultText, config, warn
       entry.text?.includes(parsed.contradictStatement))
     : undefined
   const contradiction = cited === undefined ? null : { utteranceId: cited.id, statement: parsed.contradictStatement }
+  const judgment = outcome.failed ? null : parsed.judgment
   if (parsed.kind === 'absorb' && contradiction === null && !outcome.failed) {
     return {
       kind: 'absorb',
@@ -264,6 +295,7 @@ export async function compileResult({ ctx, engine, job, resultText, config, warn
       loops: [],
       branch: job.branchId ?? null,
       jobId: job.id,
+      ...(judgment === null ? {} : { inquiryJudgment: judgment }),
       // 即使这次没有可上报的变化，原始报告也要能回查：摘要不能是唯一记录。
       detail: [parsed.detail ?? '', '', outcomeDetail, '', rawDetail].filter((part) => part !== '').join('\n').trim(),
     }
@@ -283,6 +315,7 @@ export async function compileResult({ ctx, engine, job, resultText, config, warn
     newConclusion: contradiction !== null,
     contradiction,
     jobId: job.id,
+    ...(judgment === null ? {} : { inquiryJudgment: judgment }),
     question: parsed.question ?? (outcome.failed ? '要不要看具体停在哪，或重试？' : '要不要看看结果？'),
     detail: [parsed.detail ?? '', '', outcomeDetail, '', rawDetail].filter((part) => part !== '').join('\n').trim(),
   }

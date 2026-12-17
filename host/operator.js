@@ -7,7 +7,8 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { resolve as resolvePath } from 'node:path'
+import { realpathSync } from 'node:fs'
+import { resolve as resolvePath, sep } from 'node:path'
 
 import { renderContractPrompt, renderDraftPrompt, validateContract, validateDraft } from './contract.js'
 import { DEFAULTS, readConfig } from './config-defaults.js'
@@ -20,6 +21,7 @@ import { activationSpec, readSubagentModelSelection, subagentProviderName } from
  * 建完就放，不等 Operator 的整段执行。直接 ink_dispatch 与 Ink 后台试做共用。
  */
 const READ_ONLY_ALLOW = Object.freeze(['read'])
+const WORKSPACE_READ_ONLY_ALLOW = Object.freeze(['read', 'glob', 'grep'])
 
 // 子会话输出的环形缓冲：只留最近 40 行 / 20 个文件，单行最多 200 字。
 const TAIL_LINE_LIMIT = 40
@@ -48,6 +50,24 @@ function normalizeWriteScopes(value) {
     if (scope !== '' && !out.includes(scope)) out.push(scope)
   }
   return out
+}
+
+/** 共享资源名（例如 audio-output、printer:x1）：不写在文件范围里，但同样必须独占。 */
+function normalizeResources(value) {
+  if (!Array.isArray(value)) return []
+  const out = []
+  for (const entry of value) {
+    if (typeof entry !== 'string') continue
+    const resource = entry.trim()
+    if (resource !== '' && !out.includes(resource)) out.push(resource)
+  }
+  return out
+}
+
+/** 只要取消/超时请求还没得到执行者结束确认，范围就继续占着，不能被新任务抢走。 */
+function jobHoldsScopes(job) {
+  if (LIVE_JOB_STATES.includes(String(job?.state))) return true
+  return job?.cancelRequested === true && job?.stopConfirmed !== true
 }
 
 /** 宿主写范围重叠规则：相等，或一方是另一方的目录前缀。 */
@@ -326,9 +346,10 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
   // facts：派发合约依赖的事实卡 id（ink_dispatch.facts，已由调用方校验存在）。
   // 只随 job 记录落账（job.facts，鱼骨线间往来层的推导源 b）；不传就不写这个字段。
   // writeScopes / inbox 同样从 input 原样取（ink_dispatch 把 args 整体交给 start）。
-  const start = async ({ agent, engine, input, branchId = null, facts = null, mode = null, readOnly = false, readOnlyMaterials = [] }) => {
+  const start = async ({ agent, engine, input, branchId = null, facts = null, mode = null, readOnly = false, readOnlyMaterials = [], readOnlyScope = 'materials' }) => {
     // 写范围（P1a）：只有非空时才参与预检，也才落进 job 记录。
     const writeScopes = normalizeWriteScopes(input?.writeScopes)
+    const resources = normalizeResources(input?.resources)
     const inboxId = typeof input?.inbox === 'string' ? input.inbox.trim() : ''
     const draft = input?.draft === true
     const check = draft ? validateDraft(input) : validateContract(input)
@@ -347,40 +368,77 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     let reservedChildId = null
     let removeAgentHook = null
     let readOnlyInstalled = false
-    let materialPath = null
+    let materialPaths = null
+    const workspaceReadOnly = readOnly && readOnlyScope === 'workspace'
+    const readOnlyTools = workspaceReadOnly ? [...WORKSPACE_READ_ONLY_ALLOW] : [...READ_ONLY_ALLOW]
+    let workspaceRoot = null
+    let insideWorkspace = null
     if (readOnly) {
-      if (!Array.isArray(readOnlyMaterials) || readOnlyMaterials.length !== 1) {
-        throw new Error('只读核验必须且只能授权一份材料')
+      if (!workspaceReadOnly && (!Array.isArray(readOnlyMaterials) || readOnlyMaterials.length < 1 || readOnlyMaterials.length > 3)) {
+        throw new Error('只读核验必须授权一至三份材料')
       }
       if (typeof ctx?.on !== 'function' || typeof ctx?.get !== 'function') {
         throw new Error('只读核验需要宿主 agent/created 与工具限制能力')
       }
       const base = agent?.cwd ?? agent?.session?.header?.cwd ?? process.cwd()
-      if (typeof engine?.resolveInspectionMaterial !== 'function') {
-        throw new Error('只读核验需要宿主材料授权校验')
-      }
-      materialPath = engine.resolveInspectionMaterial({
-        branchId,
-        material: String(readOnlyMaterials[0]),
-        base,
-      })
-      if (materialPath === null) {
-        throw new Error('只读材料不来自对话明确指定的路径或当前分支交付物，拒绝授权')
+      if (workspaceReadOnly) {
+        try {
+          workspaceRoot = realpathSync(resolvePath(String(base)))
+        } catch {
+          throw new Error('只读工作区不可用')
+        }
+        insideWorkspace = (value) => {
+          let resolved = resolvePath(workspaceRoot, String(value ?? ''))
+          try { resolved = realpathSync(resolved) } catch { /* 不存在的路径按字面判断，越界仍拒绝 */ }
+          return resolved === workspaceRoot || resolved.startsWith(`${workspaceRoot}${sep}`)
+        }
+      } else {
+        if (typeof engine?.resolveInspectionMaterial !== 'function') {
+          throw new Error('只读核验需要宿主材料授权校验')
+        }
+        materialPaths = []
+        for (const material of readOnlyMaterials) {
+          const resolved = engine.resolveInspectionMaterial({
+            branchId,
+            material: String(material),
+            base,
+          })
+          if (resolved === null) {
+            throw new Error('只读材料不来自对话明确指定的路径或当前分支交付物，拒绝授权')
+          }
+          if (!materialPaths.includes(resolved)) materialPaths.push(resolved)
+        }
       }
       reservedChildId = `session-${randomUUID()}`
       removeAgentHook = ctx.on('agent/created', ({ agent: child }) => {
         if (child === undefined || String(child.session?.id) !== reservedChildId) return
         const tools = child.ctx?.tools
         if (typeof tools?.restrict !== 'function' || typeof tools?.guard !== 'function') return
-        tools.restrict({ allow: [...READ_ONLY_ALLOW] })
+        tools.restrict({ allow: [...readOnlyTools] })
         tools.guard((execution) => {
-          if (!READ_ONLY_ALLOW.includes(String(execution?.name ?? ''))) {
-            return 'read-only inspection: only the authorized read tool is available'
+          const name = String(execution?.name ?? '')
+          if (!readOnlyTools.includes(name)) {
+            return workspaceReadOnly
+              ? 'read-only workspace research: only read, glob and grep are available'
+              : 'read-only inspection: only the authorized read tool is available'
           }
           const args = execution?.arguments ?? {}
+          if (workspaceReadOnly) {
+            if (name === 'read') {
+              const target = args?.file_path ?? args?.path
+              if (typeof target !== 'string' || target.trim() === '') return 'read-only workspace research: no file path'
+              if (!insideWorkspace(target)) return 'read-only workspace research: path outside workspace'
+            } else {
+              const target = args?.path ?? args?.cwd ?? args?.dir
+              if (target !== undefined && (typeof target !== 'string' || !insideWorkspace(target))) {
+                return 'read-only workspace research: path outside workspace'
+              }
+            }
+            return undefined
+          }
           const target = args?.file_path ?? args?.path
           if (typeof target !== 'string' || target.trim() === '') return 'read-only inspection: no material path'
-          if (resolvePath(String(base), target) !== materialPath) return 'read-only inspection: material outside authorization'
+          if (!materialPaths.includes(resolvePath(String(base), target))) return 'read-only inspection: material outside authorization'
           return undefined
         })
         readOnlyInstalled = true
@@ -394,11 +452,22 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     const effectiveInput = readOnly
       ? {
           ...input,
-          boundary: '宿主只读核验：仅允许读取下面这一份授权材料；禁止写入、修改、提交、浏览器、网络或任何对外动作。',
-          acceptance: '只返回从授权材料读到的观察，并标出行号/位置/原文出处；不要把对话里已有的答案当作验收样例。',
+          boundary: workspaceReadOnly
+            ? '宿主只读研究：仅可读取工作区内项目文件（read/glob/grep）；禁止写入、修改、提交、浏览器、网络或任何对外动作。'
+            : '宿主只读核验：仅允许读取下列授权材料；禁止写入、修改、提交、浏览器、网络或任何对外动作。',
+          acceptance: workspaceReadOnly
+            ? '只返回从工作区项目文件读到的观察，并标明文件与行号/原文出处；证据不足写未知；不要把对话里已有的答案当作验收样例。'
+            : '只返回从授权材料读到的观察，并标出行号/位置/原文出处；不要把对话里已有的答案当作验收样例。',
           acceptanceSample: '观察：……；出处：授权材料第 N 行。',
         }
       : input
+    const readOnlyScopeText = !readOnly
+      ? ''
+      : workspaceReadOnly
+        ? '只读研究范围：当前工作区内的项目文件；可使用 read / glob / grep 查找与问题相关的文件与证据，禁止写入、命令、浏览器、网络或对外动作。'
+        : materialPaths.length === 1
+          ? `唯一授权材料：${materialPaths[0]}`
+          : `授权材料（${materialPaths.length} 份，仅可读取以下文件）：\n${materialPaths.map((path) => `- ${path}`).join('\n')}`
     // 两级超时按派发时刻读数：软预算只记 overdueAt，过了硬预算才升级成阻塞预览。
     const softTimeoutMs = readMillis(readConfig(config, 'operatorTimeoutMs'), DEFAULTS.operatorTimeoutMs)
     const hardTimeoutMs = readMillis(readConfig(config, 'operatorHardTimeoutMs'), softTimeoutMs * 2)
@@ -408,7 +477,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
       // 写范围预检（P1a）：先于 addLoop/addJob，冲突就一个字节都不落账。
       if (writeScopes.length > 0) {
         for (const other of engine.state.jobs.values()) {
-          if (!LIVE_JOB_STATES.includes(String(other?.state))) continue
+          if (!jobHoldsScopes(other)) continue
           const theirs = normalizeWriteScopes(other?.writeScopes)
           if (theirs.length === 0) continue
           for (const mine of writeScopes) {
@@ -416,6 +485,17 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
               if (writeScopesOverlap(mine, path)) {
                 throw new Error(`写范围冲突：${other.id} 正在写 ${path}；先等它或换路径`)
               }
+            }
+          }
+        }
+      }
+      if (resources.length > 0) {
+        for (const other of engine.state.jobs.values()) {
+          if (!jobHoldsScopes(other)) continue
+          const theirs = normalizeResources(other?.resources)
+          for (const mine of resources) {
+            if (theirs.includes(mine)) {
+              throw new Error(`资源冲突：${other.id} 正在占用 ${mine}；先等它释放或换一种方式`)
             }
           }
         }
@@ -446,6 +526,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
         ...(mode === null ? {} : { mode }),
         // 写范围与问询来源同样只在非空时落账（缺省时账本形状与 0.3.2 逐字节一致）。
         ...(writeScopes.length === 0 ? {} : { writeScopes: [...writeScopes] }),
+        ...(resources.length === 0 ? {} : { resources: [...resources] }),
         ...(inboxId === '' ? {} : { inboxId }),
         childId: null,
         state: 'running',
@@ -490,7 +571,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
             type: 'text',
             text: (draft ? renderDraftPrompt(effectiveInput) : renderContractPrompt(effectiveInput, branchSlice)) +
               (readOnly
-                ? `\n\n## 宿主只读核验（以此为准）\n唯一授权材料：${materialPath}\n只能使用 read 工具读取该文件；其它工具、浏览器、网络、写入和提交全部不可用。验收只要求返回观察与出处，不要复述对话里已有的答案。`
+                ? `\n\n## 宿主只读核验（以此为准）\n${readOnlyScopeText}\n${workspaceReadOnly ? '只读查找工作区内项目材料' : '只能使用 read 工具读取这些授权文件'}；其它工具、浏览器、网络、写入和提交全部不可用。验收只要求返回观察与出处，不要复述对话里已有的答案。报告像给同事的便签：先给发现，再列关键证据；不要写过程流水或长报告。`
                 : ''),
           }],
           signal: controller.signal,
@@ -599,7 +680,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     const timer = setTimeout(() => {
       clearInterval(stallTimer)
       // 超时守夜：只投递 [阻塞] 预览，不替 Mind/用户做回滚决定（SPEC §3.4）。
-      engine.updateJob(jobId, { state: 'timeout', timeoutAt: Date.now(), endedAt: Date.now() }).catch(() => undefined)
+      engine.updateJob(jobId, { state: 'timeout', timeoutAt: Date.now(), endedAt: Date.now(), stopConfirmed: false }).catch(() => undefined)
       const synthetic = engine.state.jobs.get(jobId) ?? { id: jobId, loopId: loop.id, branchId, label: input.goal.slice(0, 40) }
       // 超时是 Ink 视角的终态：任务卡一起收口；若之后仍有产出，走晚到结果审计，不再冒充活跃任务。
       void settleCard(ctx, agent, teamTask, '未完成（超时）')
@@ -715,7 +796,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
         progress.delete(String(activation.childId))
         if (canceled) {
           // 取消优先于一切终态：不编译、不进草稿，只投一条非阻塞预览说明它真的停住了。
-          await engine.updateJob(jobId, { state: 'canceled', endedAt: Date.now(), stopReason: 'canceled' })
+          await engine.updateJob(jobId, { state: 'canceled', endedAt: Date.now(), stopReason: 'canceled', stopConfirmed: true })
           await engine
             .recordAction({
               action: '取消',
@@ -745,6 +826,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
           state: result?.stopReason === 'completed' ? 'done' : 'failed',
           endedAt: Date.now(),
           stopReason: result?.stopReason ?? null,
+          stopConfirmed: true,
           // alpha.4 起 diagnostic 专门承载非 completed 的原因；rc.1 同形，落账不影响旧宿主。
           diagnostic: typeof result?.diagnostic === 'string' ? result.diagnostic.slice(0, 4096) : null,
           // 超时之后才回来的产出：留痕，读运行时视图时不再冒充活跃作业。
@@ -818,6 +900,11 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
           stopReason: result?.stopReason ?? null,
         }
         const note = await compileResult({ ctx, engine, job, resultText: text, config, warn })
+        if (note?.inquiryJudgment && typeof engine.applyInquiryJudgment === 'function') {
+          await engine.applyInquiryJudgment(note.inquiryJudgment).catch((error) => {
+            warn(`研究结果写回失败：${error?.message ?? error}`)
+          })
+        }
         await engine.deliverNote(note)
       })
       .catch(async (error) => {
@@ -829,7 +916,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
         childProgress.delete(String(activation.childId))
         progress.delete(String(activation.childId))
         try {
-          await engine.updateJob(jobId, { state: 'failed', endedAt: Date.now(), stopReason: 'settle-threw' })
+          await engine.updateJob(jobId, { state: 'failed', endedAt: Date.now(), stopReason: 'settle-threw', stopConfirmed: true })
           await engine
             .recordAction({
               action: '失败',

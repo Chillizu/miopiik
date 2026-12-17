@@ -760,7 +760,7 @@ test('对话编译静默落账：applyConversationCompile 直接写事实与开�
         { claim: '模型默认继承会话，也可单独配置', refs: ['U-2'], conf: 'mid', status: 'decided', supersedes: oldFact.id },
       ],
       loops: [
-        { type: 'promise', text: '补一份跨天恢复测试', pointer: 'U-3', closureCondition: '测试通过' },
+        { type: 'awaiting-user', text: '等用户确认跨天恢复测试', pointer: 'U-3', closureCondition: '用户回答' },
       ],
       closedLoops: [existingLoop.id],
       question: '',
@@ -842,7 +842,7 @@ test('低置信闸门只作用于 claims：同批 loops 照旧登记、closedLoo
 
     const note = await ctx.engine.applyConversationCompile({
       claims: [{ claim: '接口形态还没想清楚', refs: ['U-3'], conf: 'low', status: 'decided', supersedes: '' }],
-      loops: [{ type: 'promise', text: '补一份跨天恢复测试', pointer: 'U-3', closureCondition: '测试通过' }],
+      loops: [{ type: 'awaiting-user', text: '补一份跨天恢复测试', pointer: 'U-3', closureCondition: '测试通过' }],
       closedLoops: [existingLoop.id],
       question: '',
     })
@@ -1190,7 +1190,7 @@ test('MIO-64：状态里有可观测的余量信号，缓存命中明确标未�
   }
 })
 
-test('MIO-54：缺省状态只登记待确认开环，不落事实卡；明确 decided 才落账', async () => {
+test('MIO-54：缺省状态不落事实也不自动长成开环；明确 decided 才落账', async () => {
   const ctx = await fixture()
   try {
     await ctx.engine.applyConversationCompile({
@@ -1205,10 +1205,7 @@ test('MIO-54：缺省状态只登记待确认开环，不落事实卡；明确 d
     const facts = ctx.engine.listFacts()
     assert.equal(facts.length, 1)
     assert.equal(facts[0].claim, '用户明确拍板走收件箱')
-    const loop = ctx.engine.listLoops().find((entry) => entry.status === 'active')
-    assert.ok(loop)
-    assert.match(loop.text, /inbox approach/)
-    assert.ok(['pending-option', 'forming-intent'].includes(loop.type))
+    assert.equal(ctx.engine.listLoops().filter((entry) => entry.status === 'active').length, 0)
   } finally {
     await ctx.cleanup()
   }

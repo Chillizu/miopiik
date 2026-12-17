@@ -725,6 +725,49 @@ test('writeScopes：不重叠放行；已结束的作业不再占住范围', asy
   assert.equal(third.jobId, 'J-3')
 })
 
+test('共享资源互斥：同一设备同时只能有一个活作业占用；结束后释放', async () => {
+  const h = makeMockHarness({ stallMs: 60_000 })
+  await startWith(h, { goal: '先试听到设备', draft: true, resources: ['audio-output', 'printer:x1'] })
+  assert.deepEqual(h.jobs.get('J-1')?.resources, ['audio-output', 'printer:x1'])
+  await assert.rejects(
+    () => startWith(h, { goal: '再占同一设备', draft: true, resources: ['audio-output'] }),
+    /资源冲突：J-1 正在占用 audio-output；先等它释放或换一种方式/,
+  )
+  const other = await startWith(h, { goal: '只用另一个资源', draft: true, resources: ['microphone'] })
+  assert.equal(other.jobId, 'J-2')
+  h.resolveActivation({ stopReason: 'completed', output: [] })
+  await wait(30)
+  assert.equal(h.jobs.get('J-1')?.state, 'done')
+  const third = await startWith(h, { goal: '设备释放后再试听', draft: true, resources: ['printer:x1'] })
+  assert.equal(third.jobId, 'J-3')
+})
+
+test('停止未确认：取消请求后仍占写范围与资源，不能被新任务抢走', async () => {
+  const h = makeMockHarness({ stallMs: 60_000 })
+  // 模拟进程失联后留下的状态：取消已请求，但执行者尚未确认退出。
+  h.jobs.set('J-8', {
+    id: 'J-8',
+    state: 'canceled',
+    cancelRequested: true,
+    stopConfirmed: false,
+    writeScopes: ['host/tools.js'],
+    resources: ['audio-output'],
+  })
+  await assert.rejects(
+    () => startWith(h, { goal: '抢占尚未释放的文件', draft: true, writeScopes: ['host/'] }),
+    /写范围冲突：J-8 正在写 host\/tools\.js/,
+  )
+  await assert.rejects(
+    () => startWith(h, { goal: '抢占尚未释放的设备', draft: true, resources: ['audio-output'] }),
+    /资源冲突：J-8 正在占用 audio-output/,
+  )
+  // 确认退出后，范围自然释放。
+  const job = h.jobs.get('J-8')
+  h.jobs.set('J-8', { ...job, stopConfirmed: true })
+  const next = await startWith(h, { goal: '确认释放后继续', draft: true, writeScopes: ['host/tools.js'], resources: ['audio-output'] })
+  assert.equal(next.jobId, 'J-1')
+})
+
 test('writeScopes/inbox 缺省时任务记录形状不变（无新字段）', async () => {
   const h = makeMockHarness({ stallMs: 60_000 })
   await startWith(h, { goal: '不传写范围与问询', draft: true })
