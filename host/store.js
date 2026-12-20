@@ -10,8 +10,9 @@
 import { mkdir, readFile, appendFile, rename, stat, unlink } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { indexInkEventRecord } from './ink-events.js'
 
-export const LOG_NAMES = Object.freeze(['observations', 'notes', 'loops', 'facts', 'inbox', 'briefings', 'jobs', 'drafts', 'cases', 'branches', 'folds', 'details', 'ink-context', 'ink-debug', 'widgets'])
+export const LOG_NAMES = Object.freeze(['observations', 'notes', 'loops', 'facts', 'inbox', 'briefings', 'jobs', 'drafts', 'cases', 'branches', 'folds', 'details', 'ink-context', 'ink-debug'])
 
 export function emptyState(sessionId) {
   return {
@@ -32,7 +33,6 @@ export function emptyState(sessionId) {
     folds: new Map(),
     details: [],
     // Extra 展示层：Mind 提交的 view spec（只增，保留最近若干条）。
-    widgets: [],
     counters: { obs: 0, note: 0, loop: 0, fact: 0, inbox: 0, job: 0, draft: 0, case: 0, branch: 0, fold: 0 },
     epoch: 0,
     // L3 视图版本：只关心会改变 L3 文本的账本。预装配快照带着这个版本比对。
@@ -80,6 +80,8 @@ export function reclassifyLegacyUser(record) {
 
 /** 把一条记录折叠进内存状态。纯函数式（只改传入的 state）。 */
 export function applyRecord(state, log, record) {
+  // 工作台事件索引：与业务状态同路径增量派生，不改状态、不写日志。
+  try { indexInkEventRecord(state, log, record) } catch { /* 只读投影索引失败不影响账本回放 */ }
   const affectsL3 =
     log === 'notes' ||
     log === 'inbox' ||
@@ -140,8 +142,19 @@ export function applyRecord(state, log, record) {
     }
     case 'facts': {
       if (record.op === 'add') {
-        state.facts.set(record.fact.id, { ...record.fact })
-        state.counters.fact = bump(state.counters.fact, record.fact.id)
+        const fact = { ...record.fact }
+        state.facts.set(fact.id, fact)
+        state.counters.fact = bump(state.counters.fact, fact.id)
+        // 一条 add 记录可同时明确取代旧卡：重放顺序与落盘顺序一致，不依赖两条记录之间没有崩溃。
+        const supersededId = typeof record.supersedes === 'string' && record.supersedes !== '' ? record.supersedes : null
+        if (supersededId !== null && supersededId !== fact.id) {
+          const target = state.facts.get(supersededId)
+          if (target !== undefined) {
+            target.stale = true
+            target.invalidatedAt = record.at ?? fact.createdAt ?? null
+            target.invalidatedReason = record.reason ?? null
+          }
+        }
         return
       }
       const fact = state.facts.get(record.factId)
@@ -187,17 +200,18 @@ export function applyRecord(state, log, record) {
       }
       const job = state.jobs.get(record.jobId)
       if (job === undefined) return
-      if (record.op === 'update') Object.assign(job, record.patch ?? {})
-      return
-    }
-    case 'widgets': {
-      if (record.op === 'clear') {
-        state.widgets = []
-        return
-      }
-      if (record.op === 'show' && record.spec !== undefined) {
-        state.widgets.push({ ...record.spec, at: record.at ?? null })
-        if (state.widgets.length > 30) state.widgets = state.widgets.slice(-30)
+      if (record.op === 'update') {
+        Object.assign(job, record.patch ?? {})
+        // 子任务可能先 ink_report 再被撤回。回放时 facts 已装入，沿同一条停止记录撤下其报告。
+        if (record.patch?.cancelRequested || record.patch?.state === 'canceled') {
+          for (const fact of state.facts.values()) {
+            if (fact.stale || fact.source !== 'operator' || fact.scope !== 'session') continue
+            if (fact.provenance?.[0] !== `job:${job.id}`) continue
+            fact.stale = true
+            fact.invalidatedAt = record.at
+            fact.invalidatedReason = `${job.id} 已请求停止，报告待复核`
+          }
+        }
       }
       return
     }
@@ -249,8 +263,15 @@ export function applyRecord(state, log, record) {
           branch.judgment = null
         }
         branch.updatedAt = record.at
+      } else if (record.op === 'connection') {
+        branch.connection = record.connection
+        branch.updatedAt = record.at
       } else if (record.op === 'inquiry-judgment') {
         branch.judgment = record.judgment ?? null
+        // 一条记录同时提交结论与问题状态。旧账本另有 inquiry 记录，仍按原顺序回放。
+        if (record.markJudged === true && branch.inquiry && branch.judgment?.revision === branch.inquiry.revision) {
+          branch.inquiry = { ...branch.inquiry, status: 'judged', at: record.at }
+        }
         branch.updatedAt = record.at
       } else if (record.op === 'inquiry-observation') {
         // 观测补丁只合并到当前研究问题上；旧账本没有 observation 时按空对象补齐。

@@ -244,8 +244,10 @@ test('研究结果不刷屏：结果确认后退出 L3；换话题的开放问�
       change: '保留原文回取入口',
       unknown: '真实对话尚未测',
       verdict: 'refuted',
-      refs: ['U-2'],
+      refs: ['U-1'],
     })
+    assert.doesNotMatch(ctx.engine.l3Text(), /模拟测试里摘要漏掉了原始数字/u)
+    await observeUser(ctx.engine, '回到长期记忆，摘要测试有什么进展？')
     assert.match(ctx.engine.l3Text(), /模拟测试里摘要漏掉了原始数字/u, '新证据到达时出现一次')
 
     const acked = await ctx.engine.acknowledgeInquiryJudgment(branch.id)
@@ -342,7 +344,13 @@ test('研究结果注入 L3 后自动视为已送达，不要求 Mind 再调确�
       refs: ['U-1'],
     })
     await ctx.engine.queue
-    assert.match(ctx.engine.l3Text(), /摘要丢失了原始数字/u)
+    const injected = ctx.engine.l3Text()
+    assert.match(injected, /摘要丢失了原始数字/u)
+    await ctx.engine.queue
+    assert.equal(ctx.engine.state.branches.get(branch.id).judgment.acknowledged, false)
+    ctx.engine.observe({ type: 'user/message', data: {
+      source: { kind: 'runtime-context', sections: [{ name: 'miopiik:l3', text: injected }] },
+    } })
     await ctx.engine.queue
     assert.equal(ctx.engine.state.branches.get(branch.id).judgment.acknowledged, true)
     assert.doesNotMatch(ctx.engine.l3Text(), /\[研究\]/u)
@@ -525,4 +533,83 @@ test('旧账本的研究问题没有观测字段时仍可正常读取', async ()
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('改口先入队时，旧结论不能把问题改回旧修订，重开账本也一样', async () => {
+  const ctx = await fixture()
+  try {
+    const branch = await ctx.engine.openBranch({ label: '检索', summary: '检索质量' })
+    const inquiry = { branch: branch.id, question: '摘要足够吗', refs: ['U-1'] }
+    await ctx.engine.applyInquiry(inquiry)
+    const change = ctx.engine.applyInquiry({ ...inquiry, question: '原文检索如何验收', refs: ['U-2'] })
+    const stale = ctx.engine.applyInquiryJudgment({
+      branch: branch.id, revision: 1, evidence: '旧证据', change: '旧方向', refs: ['U-1'],
+    })
+    await change
+    assert.equal(await stale, null)
+    const reopened = await openStore(ctx.dir, 'session-1')
+    for (const state of [ctx.engine.state, reopened.state]) {
+      const live = state.branches.get(branch.id)
+      assert.equal(live.inquiry.revision, 2)
+      assert.equal(live.judgment, null)
+    }
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
+test('DSH 进程与对话目录不同，核验中文路径与 CSV 仍只放行原话指明的文件', async t => {
+  const ctx = await fixture()
+  t.after(ctx.cleanup)
+  const engine = new Engine({ sessionId: 'session-1', store: ctx.engine.store, workspace: ctx.dir })
+  for (const f of ['交接.txt', '样本.csv', '本.csv', 'sample.csv', '错.csv']) {
+    await writeFile(join(ctx.dir, f), f)
+  }
+  await observeUser(engine, '请让后台读一下当前目录下的样本.csv，交接.txt 也可核对。')
+  const b = await engine.openBranch({ label: '核实材料' })
+  const result = await engine.applyInquiry({ branch: b.id, question: '说法一致吗', refs: ['U-1'], materials: ['交接.txt', '样本.csv', 'sample.csv'] })
+  assert.deepEqual(result.inspection.materials, ['交接.txt', '样本.csv'])
+  assert.equal(engine.dueInspections().length, 1)
+  for (const material of ['本.csv', 'sample.csv', '../样本.csv', '错.csv']) {
+    assert.equal(engine.resolveInspectionMaterial({ branchId: b.id, material }), null, material)
+  }
+  const another = new Engine({ sessionId: 'session-2', store: await openStore(join(ctx.dir, 'other'), 'session-2'), workspace: ctx.dir })
+  await observeUser(another, '还是让后台看同一份样本.csv，仍然只读。')
+  const branch = await another.openBranch({ label: '预览' })
+  assert.equal(another.resolveInspectionMaterial({ branchId: branch.id, material: '样本.csv' }), join(ctx.dir, '样本.csv'))
+})
+
+test('同事的转述不能覆盖带有后台实测出处的判断，新的亲自复核仍能更正', async t => {
+  const ctx = await fixture()
+  t.after(ctx.cleanup)
+  const { engine } = ctx
+  await observeUser(engine, '检查月亮键。')
+  const b = await engine.openBranch({ label: '说明书' })
+  await engine.applyInquiry({ branch: b.id, question: '长按能静音吗', refs: ['U-1'] })
+  const first = { branch: b.id, change: '改写长按说明', evidence: '观测第 1 行，长按只关灯', refs: ['J-1'], verdict: 'refuted' }
+  await engine.applyInquiryJudgment(first)
+  await observeUser(engine, '我同事说长按短按都一样。我没说同意。')
+  const attempt = { ...first, change: '改回旧版', evidence: '同事声称一样', refs: ['U-2'] }
+  assert.equal(await engine.applyInquiryJudgment(attempt), null)
+  assert.equal(engine.state.branches.get(b.id).judgment.evidence, first.evidence)
+  await observeUser(engine, '我亲自复核，新版确实改成长按静音。')
+  const corrected = await engine.applyInquiryJudgment({ ...attempt, refs: ['U-3'], evidence: '新版复核' })
+  assert.equal(corrected.judgment.evidence, '新版复核')
+})
+
+test('剧场清单：模型照抄成对书名号时仍绑定用户授权的文件，歧义时拒绝', async t => {
+  const ctx = await fixture()
+  t.after(ctx.cleanup)
+  const engine = new Engine({ sessionId: 'session-1', store: ctx.engine.store, workspace: ctx.dir })
+  await writeFile(join(ctx.dir, '清单.txt'), '底片仅供馆内研究')
+  await writeFile(join(ctx.dir, '草案.txt'), '过期')
+  await observeUser(engine, '能不能一起放取决于最新的《清单.txt》，这份文件准许后台只读，你先别亲自查。')
+  const b = await engine.openBranch({ label: '剧场' })
+  const resolve = material => engine.resolveInspectionMaterial({ branchId: b.id, material })
+  const result = await engine.applyInquiry({ branch: b.id, question: '最新《清单.txt》是否允许三件同时公开？', refs: ['U-1'], materials: ['《清单.txt》'] })
+  assert.equal(result.inspection?.materials.length, 1)
+  assert.equal(resolve(result.inspection.materials[0]), join(ctx.dir, '清单.txt'))
+  for (const name of ['《清单.txt', '《草案.txt》', '《../清单.txt》', '《清单.txt」']) assert.equal(resolve(name), null)
+  await writeFile(join(ctx.dir, '《清单.txt》'), '同名字面文件')
+  assert.equal(resolve('《清单.txt》'), null)
 })

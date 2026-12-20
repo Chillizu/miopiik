@@ -546,6 +546,7 @@ test('cancel：停住子会话、落 canceled、只投非阻塞预览，跳过�
   const job = h.jobs.get('J-1')
   assert.equal(job?.state, 'canceled')
   assert.equal(job?.cancelRequested, true)
+  assert.equal(job?.cancelReason, '用户要求停')
   assert.equal(h.delivered.length, 1)
   assert.equal(h.delivered[0].note.kind, 'preview')
   assert.match(h.delivered[0].note.claim, /已停住/)

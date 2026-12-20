@@ -13,7 +13,7 @@ function clip(text, max = 26) {
 }
 
 const COMPILE_SYSTEM = `You are Ink, the backstage compiler of MiOpIIk.
-You receive a background Operator's final report, the contract it worked under, Mind's recent statements to the user, and (when present) the active research question. Mind never sees the raw report. Compile it into ONE terse handoff note for a busy colleague.
+You receive a background Operator's final report, the contract it worked under, Mind's recent statements to the user, and (when present) the active research question. Mind never sees the raw report. Compile it into ONE terse handoff note in the conversation language. Keep the precise action, unit and object subtype in both the short claim and the evidence. Do not broaden scope. Mark missing details unknown. Do not invent prior advice.
 
 Output STRICT JSON only, no prose, no markdown fences:
 {"kind":"preview"|"absorb","claim":"<=40 chars, concrete, no jargon","question":"one question Mind can ask the user, or empty","conf":"low"|"mid"|"high","detail":"only the evidence that matters, <=120 chars","contradicts":true|false,"contradictStatement":"exact words Mind said that this report contradicts, or empty","contradictsUtterance":"U-n of the contradicted statement if listed, else empty","judgment":null OR {"prior":"Mind's previous advice","evidence":"what the report actually observed","change":"how the advice changes","unknown":"what remains unknown","verdict":"supported"|"refuted"|"inconclusive","refs":["U-n"]}}
@@ -23,7 +23,7 @@ Rules:
 - claim states what changed or what was found, not what was done; no "I completed" phrasing, no report tone.
 - detail: short, concrete evidence only; do not copy or summarize the whole report.
 - question: optional; only if the user can answer it in one sentence; otherwise empty.
-- Never invent facts not in the report; lower conf when unsure.
+- Do not join separate observations into an unverified association. If a result is known but the object it applies to is not identified, say so in claim and judgment.unknown. Do not borrow the object from the question. Never invent facts not in the report; lower conf when unsure.
 - Outcome is authoritative. If the task failed, timed out or stalled, kind MUST be "preview", claim must say it did not finish and why, and partial output must be called partial. Never present unfinished work as completed.
 - contradicts=true ONLY when the report directly contradicts something Mind told the user: quote it verbatim and cite its U-n when listed. Old statements may be contradicted by new evidence.
 - judgment only when an "Active research question" section is present, the task completed, and the report gives relevant evidence. State the prior advice, observed evidence, how advice changes now, what remains unknown, and verdict; cite supporting U-n. Never invent evidence or overstate inconclusive results. Otherwise judgment MUST be null.
@@ -56,6 +56,19 @@ function contractBlock(job) {
     `预算：${contract.budget ?? '（未记录）'}`,
   ]
   return lines.join('\n')
+}
+
+// 有明确标记的短摘录时直接保留报告中的独立原句，避免二次概括把不同观察拼在一起。
+// 只能证明文字出自该份报告，不能标成宿主已核对的源文件。过长时不截半句。
+function reportExcerpt(report) {
+  const parts = []
+  for (const line of String(report ?? '').split(/\r?\n/u)) {
+    const match = /^\s*(?:[-*]\s+)?摘录[：:]\s*(\S.*)$/u.exec(line)
+    if (match) parts.push(match[1].trim())
+  }
+  if (!parts.length || parts.length > 4) return null
+  const text = '报告摘录 ' + JSON.stringify(parts)
+  return text.length <= 110 ? text : null
 }
 
 /** 从模型输出里抽 JSON（容忍代码围栏与前后废话）。 */
@@ -93,11 +106,11 @@ export function parseCompileOutput(text, context = null) {
       judgment = {
         branch: context.job?.branchId ?? null,
         prior: typeof data.judgment.prior === 'string' ? data.judgment.prior.trim().slice(0, 200) : '',
-        evidence,
+        evidence: reportExcerpt(context.report) ?? evidence,
         change,
         unknown: typeof data.judgment.unknown === 'string' ? data.judgment.unknown.trim().slice(0, 200) : '',
         verdict: ['supported', 'refuted', 'inconclusive'].includes(data.judgment.verdict) ? data.judgment.verdict : 'inconclusive',
-        refs: cited.length > 0 ? cited : [context.job?.id ?? context.inquiry.revision],
+        refs: context.job?.id ? [context.job.id, ...cited].slice(0, 4) : cited,
         revision: context.inquiry.revision,
       }
     }
@@ -191,7 +204,7 @@ export async function compileResult({ ctx, engine, job, resultText, config, warn
     (branch.inspection?.inquiryRevision === undefined || branch.inspection.inquiryRevision === branch.inquiry.revision)
     ? branch.inquiry
     : null
-  const compileContext = { inquiry, job, utterances }
+  const compileContext = { inquiry, job, utterances, report: text.slice(0, 12000) }
 
   const ask = async (reminder) => {
     let out = ''

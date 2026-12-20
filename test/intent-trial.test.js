@@ -488,6 +488,11 @@ test('Operator 问答：先引用同一任务的契约/分支原文，不把问�
     assert.equal(answer.kind, 'answer')
     assert.equal(answer.source, 'quote')
     assert.match(answer.answer, /只在重听时显示/)
+    const topic = ctx.engine.backstageSnapshot().board.topics.find(item => item.id === branch.id)
+    const exchange = topic.events.filter(event => event.jobId === 'J-1' && ['asked', 'answered'].includes(event.kind))
+    assert.deepEqual(exchange.map(event => event.kind), ['asked', 'answered'])
+    assert.equal(exchange[0].text, '那一行是什么，什么时候收起？')
+    assert.match(exchange[1].text, /只在重听时显示/)
   } finally {
     await ctx.cleanup()
   }
@@ -857,4 +862,15 @@ test('挂起问题：只收到回执、后来失败/无采纳证据，仍不算�
   } finally {
     await ctx.cleanup()
   }
+})
+
+test('谈可行性、复述、疲惫放手与撤回都不能当成启动试做的依据', () => {
+  const check = Engine.prototype.isTrialConsent
+  for (const text of [
+    '他说可以试一版，我还没决定。', '不能做，这次先看方案。', '累了，你看着办，能做什么做什么。',
+    '我们讨论的是“做个小样”，不是现在就做。', '这方向能做。', '他说可以试一版。',
+    '我想自己试试看偏几帧的时候有差别。', '我来做个小样。', '“试试”', '好，「试试」', '还没决定要不要动手。', '我累了，随便你试试。',
+    '那就试一版。暂时不要动手。', '那就试试。不能做。', '我没让你做个小样。',
+  ]) assert.equal(check(text), false, text)
+  assert.equal(check('他说可以试一版。我同意，那就先试试。'), true)
 })

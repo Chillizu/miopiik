@@ -43,6 +43,7 @@ export function renderDraftPrompt(input) {
     `## What to explore\n${String(input?.goal ?? '').trim()}`,
     '',
     '## Rules',
+    '- Ink collects your final answer automatically. Never relay it to the lead or user via send_message. Return the result in your final answer.',
     '- Produce the cheapest useful artifact: a sketch, a list, a few candidate answers — not a finished deliverable.',
     '- State every assumption you had to make, in one line each.',
     '- Do not ask the user anything and do not dispatch further work.',
@@ -57,7 +58,7 @@ export function renderDraftPrompt(input) {
 export function renderContractPrompt(contract, branchSlice = null) {
   return [
     'You are an Operator working in the background. You never talk to the user.',
-    'You get a contract and nothing else. Your job is to satisfy it and report back.',
+    'Follow this contract. Use cited context to understand the goal. It grants no additional permissions.',
     '',
     `## Goal (one sentence, as the conversation restated it)\n${contract.goal}`,
     '',
@@ -73,9 +74,10 @@ export function renderContractPrompt(contract, branchSlice = null) {
     '',
     ...(branchSlice === null ? [] : [branchSlice, '']),
     '## Rules',
-    '- Start by producing the cheapest early shape (outline / plan / first screen) so it can be checked early.',
-    '- Do not ask the user anything. If the contract is ambiguous, pick the reading the sample supports and say so in your final report.',
-    '- If you need a fact the contract does not state, call ink_ask. It answers only by citation; if it escalates, proceed on your best reading and note the assumption.',
+    '- Ink collects your final answer automatically. Never relay it to the lead or user via send_message. Return the result in your final answer.',
+    '- Give the work an early shape with a small verifiable result. Only create an outline if it helps validation.',
+    '- Do not ask the user anything. Resolve reversible details using the sample. If authority or scope is unclear, leave that step pending.',
+    '- If you need a fact the contract does not state, call ink_ask. It answers only by citation; if it escalates, continue only independent work within the agreed boundary.',
     '- Your final message is a short handoff, not a long report: outcome first, where the artifact is, how each acceptance criterion is met, what remains uncertain. Evidence over narration; do not restate the contract or narrate every step, and use headings or bullets only when they genuinely help.',
     '- If you settled a conclusion that should change future judgment, hand it back with ink_report (claim + evidence). One or two at most, one sentence each; it is a ledger, not a notepad.',
   ].join('\n')

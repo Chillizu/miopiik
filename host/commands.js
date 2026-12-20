@@ -13,6 +13,8 @@
  * （recordInput:false 不记参数；返回文本会随 command/done 留痕，limit 上限由 audit.js 封顶）。
  */
 
+import { inkHistory, jobTopicId } from './ink-events.js'
+
 /** 解析 `/miopiik audit [page] key=value…`；纯函数，便于单测。 */
 const AUDIT_NUMBER_KEYS = Object.freeze(['day', 'before', 'beforeSeq', 'limit'])
 const AUDIT_STRING_KEYS = Object.freeze(['kind', 'branch'])
@@ -38,6 +40,28 @@ function parseAuditCommand(rest) {
   return { kind: 'audit', query }
 }
 
+const HISTORY_SCOPE = /^(?:session|[BJ]-[1-9]\d*)$/u
+
+function parseHistoryCommand(rest) {
+  if (rest.length < 1 || rest.length > 2) {
+    return { error: '用法：/miopiik history <scope> <before>（scope=session、B-1 等分支或 J-2 等独立作业）' }
+  }
+  const [scope, rawBefore] = rest
+  if (!HISTORY_SCOPE.test(scope)) {
+    return { error: `history scope 不合法：${scope}（应为 session、B-n 或 J-n）` }
+  }
+  let before = null
+  if (rawBefore !== undefined) {
+    if (!/^[1-9]\d*$/u.test(rawBefore)) {
+      return { error: `history before 要是正整数，收到 ${rawBefore}` }
+    }
+    const parsed = Number(rawBefore)
+    if (!Number.isSafeInteger(parsed)) return { error: `history before 过大：${rawBefore}` }
+    before = parsed
+  }
+  return { kind: 'history', scope, before }
+}
+
 /** 解析 `/miopiik <domain> <verb> <id>`；纯函数，便于单测。 */
 export function parseBackstageCommand(rawInput) {
   const tokens = String(rawInput ?? '')
@@ -45,10 +69,11 @@ export function parseBackstageCommand(rawInput) {
     .split(/\s+/u)
     .filter(Boolean)
   if (tokens.length === 0) {
-    return { error: '用法：/miopiik loop close L-1 ｜ loop drop L-1 ｜ fact invalidate F-1 ｜ audit [day=… limit=50 kind=… branch=…]' }
+    return { error: '用法：/miopiik loop close L-1 ｜ loop drop L-1 ｜ fact invalidate F-1 ｜ audit [day=… limit=50 kind=… branch=…] ｜ history <scope> <before>' }
   }
   const [domain, verb, id] = tokens
   if (domain === 'audit') return parseAuditCommand(tokens.slice(1))
+  if (domain === 'history') return parseHistoryCommand(tokens.slice(1))
   if (domain === 'loop' && (verb === 'close' || verb === 'drop')) {
     if (typeof id !== 'string' || id === '') return { error: '缺少开环 id（例如 L-1）' }
     return { kind: 'loop', op: verb, id }
@@ -73,7 +98,7 @@ export function registerBackstageCommand(ctx, engines) {
   ctx.effect(() =>
     commands.register({
       name: 'miopiik',
-      description: 'Ink 的后台干预：划掉一条开环（loop close/drop）、标废一张事实卡（fact invalidate），或翻全量流水（audit）',
+      description: 'Ink 的后台干预：划掉一条开环（loop close/drop）、标废一张事实卡（fact invalidate），或翻全量流水（audit / history）',
       recordInput: false,
       handler: async ({ agent, rawInput }) => {
         const parsed = parseBackstageCommand(rawInput)
@@ -84,6 +109,25 @@ export function registerBackstageCommand(ctx, engines) {
           if (parsed.kind === 'audit') {
             // 取数通道：结果装进 command result text，客户端 JSON.parse 即得 { rows, nextCursor }。
             const page = engine.auditPage(parsed.query)
+            return { kind: 'success', text: JSON.stringify(page) }
+          }
+          if (parsed.kind === 'history') {
+            const state = engine.state
+            if (parsed.scope !== 'session') {
+              if (parsed.scope.startsWith('B-')) {
+                if (!state?.branches?.has?.(parsed.scope)) {
+                  return { kind: 'error', text: `没有这个分支：${parsed.scope}` }
+                }
+              } else {
+                const job = state?.jobs?.get?.(parsed.scope)
+                if (job === undefined) return { kind: 'error', text: `没有这个作业：${parsed.scope}` }
+                const topicId = jobTopicId(state, parsed.scope)
+                if (topicId !== parsed.scope) {
+                  return { kind: 'error', text: `作业 ${parsed.scope} 属于分支 ${topicId}，请用 ${topicId} 翻历史` }
+                }
+              }
+            }
+            const page = inkHistory(state, parsed.scope, parsed.before)
             return { kind: 'success', text: JSON.stringify(page) }
           }
           if (parsed.kind === 'loop') {

@@ -22,6 +22,7 @@ import { registerBackstageCommand } from './host/commands.js'
 import { DEFAULTS } from './host/config-defaults.js'
 import { registerTools } from './host/tools.js'
 import { dispatchDueInspections, dispatchDueTrials } from './host/trials.js'
+import { createSessionScheduler } from './host/dispatch.js'
 import { isRootAgent } from './host/compat.js'
 
 // cordis 读模块的 Config 导出做配置校验（runtime.Config）；DSH settings 服务
@@ -34,32 +35,30 @@ export const inject = ['tools']
 export function apply(ctx, config) {
   const stateRoot = String(config?.stateRoot ?? DEFAULTS.stateRoot)
   const engines = new Map()
-  // 子会话控制句柄：createOperator 建好后填入；Engine 通过它读 tail/最近文件/取消。
-  const jobRuntime = { inspect: null, tail: null, cancel: null, steer: null }
   const idleTimers = new Map()
-  const trialBusy = new Set()
-
-  // 意图判定可能由 compileConversation 异步产出；turn/end 之后统一经这里调度，
-  // 不等整个 Operator 任务，也不重复派发。
-  const scheduleTrialDispatch = (agent, engine, sessionId) => {
-    if (agent === undefined || engine === undefined || trialBusy.has(sessionId)) return
-    trialBusy.add(sessionId)
-    void engine.queue
-      .then(async () => {
-        if (engines.get(sessionId) !== engine || !isRootSession(agent)) return
-        await dispatchDueTrials({ agent, engine, operator })
-        await dispatchDueInspections({ agent, engine, operator })
-      })
-      .catch((error) => warn(`试做派发失败：${error?.message ?? error}`))
-      .finally(() => trialBusy.delete(sessionId))
-  }
-
   const warn = (message) => {
     try {
       ctx.logger?.('miopiik-dsh')?.warn?.(message)
     } catch {
       // 日志不可用时不制造二次故障。
     }
+  }
+  const dispatchScheduler = createSessionScheduler({ warn: (message) => warn(message) })
+
+  // 意图判定可能由 compileConversation 异步产出；turn/end 之后统一经这里调度，
+  // 不等整个 Operator 任务。派发中再来的新方向进入同一会话的待跑位，不会因忙碌被吞掉。
+  const scheduleTrialDispatch = (agent, engine, sessionId) => {
+    if (agent === undefined || engine === undefined) return
+    void dispatchScheduler
+      .schedule(sessionId, async () => {
+        if (engines.get(sessionId) !== engine || !isRootSession(agent)) return
+        await engine.queue
+        // 等待账本队列期间可能已释放/重载会话，再次确认仍是同一个引擎。
+        if (engines.get(sessionId) !== engine || !isRootSession(agent)) return
+        await dispatchDueTrials({ agent, engine, operator })
+        await dispatchDueInspections({ agent, engine, operator })
+      })
+      .catch(() => undefined)
   }
 
   const cwdOf = (session) => {
@@ -117,10 +116,12 @@ export function apply(ctx, config) {
         const store = await openStore(join(workspaceRoot, 'sessions', sessionId), sessionId, { workspaceRoot })
         if (initializing.get(sessionId) !== pending) return
         const engine = new Engine({
-          store, sessionId, config, ctx, warn,
+          store, sessionId, config, ctx, warn, workspace: cwdOf(agent.session),
           modelHint: () => agent.model?.current?.(),
-          jobRuntime,
+          jobRuntime: null,
         })
+        // 每个 Engine 独占一份作业运行时句柄：inspect/tail/cancel/steer 都只认本会话的作业。
+        engine.jobRuntime = operator.jobRuntimeFor(engine)
         engines.set(sessionId, engine)
         // Ink 明确判 try 后（compile 异步完成）再触发一次；宿主会复核证据与防过期。
         engine.onTrialVerdict = () => scheduleTrialDispatch(agent, engine, sessionId)
@@ -181,6 +182,12 @@ export function apply(ctx, config) {
     }
   }
 
+  // DSH 在持久化 user/message 之前刷新本步的 runtime-context。
+  ctx.on('agent/pre-step', ({ agent, messages }, next) => {
+    engines.get(String(agent?.session?.id))?.previewTopic(messages)
+    return next()
+  })
+
   ctx.on('session/event', (session, event) => {
     const sessionId = String(session.id)
     const engine = engines.get(sessionId)
@@ -192,6 +199,17 @@ export function apply(ctx, config) {
     const pending = initializing.get(sessionId)
     if (pending?.session === session) pending.events.push(event)
   })
+
+  // 跨插件服务要走 ctx.inject（直接 ctx.get 在没声明依赖时拿不到）。
+  const services = { compaction: null, subagentModelSelection: null }
+  ctx.inject(['compaction'], (scope) => {
+    services.compaction = scope.compaction ?? null
+  })
+  ctx.inject(['subagentModelSelection'], (scope) => {
+    services.subagentModelSelection = scope.subagentModelSelection ?? null
+  })
+
+  const operator = createOperator({ ctx, engines, config, warn, services })
 
   // 客户端数据面：session projection（Host 计算，wire 到浏览器；不经过模型）
   const registerProjection = () => {
@@ -235,21 +253,6 @@ export function apply(ctx, config) {
   registerProjection()
   registerBackstageCommand(ctx, engines)
 
-  // 跨插件服务要走 ctx.inject（直接 ctx.get 在没声明依赖时拿不到）。
-  const services = { compaction: null, subagentModelSelection: null }
-  ctx.inject(['compaction'], (scope) => {
-    services.compaction = scope.compaction ?? null
-  })
-  ctx.inject(['subagentModelSelection'], (scope) => {
-    services.subagentModelSelection = scope.subagentModelSelection ?? null
-  })
-
-  const operator = createOperator({ ctx, engines, config, warn, services })
-  // 把 Operator 的运行时控制面接给 Engine（只读视图 / tail / 取消）。
-  jobRuntime.inspect = (jobId) => operator.runtime?.(jobId) ?? null
-  jobRuntime.tail = (jobId, lines) => operator.tail?.(jobId, lines) ?? []
-  jobRuntime.cancel = (jobId, options) => operator.cancel(jobId, options)
-  jobRuntime.steer = (jobId, message, options) => operator.steer(jobId, message, options)
   registerTools(ctx, engines, operator, services)
   registerPrompt(ctx, engines)
 }

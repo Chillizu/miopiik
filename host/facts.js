@@ -37,7 +37,7 @@ export function validateFact(fact) {
 
 /** 权威序：用户自己做的成果高于 Ink，Ink 高于 Operator 的推断。 */
 export function authorityRank(fact) {
-  if (fact.source === 'user') return 2
+  if (fact.source === 'user' || fact.decision?.by === 'user') return 2
   if (fact.source === 'ink') return 1
   return 0
 }

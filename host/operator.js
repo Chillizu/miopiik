@@ -15,6 +15,8 @@ import { DEFAULTS, readConfig } from './config-defaults.js'
 import { compileResult, fallbackPreview } from './compile.js'
 import { openCard, settleCard } from './taskboard.js'
 import { activationSpec, readSubagentModelSelection, subagentProviderName } from './compat.js'
+import { buildHandoff, handoffConflict, renderHandoffSlice } from './handoff.js'
+import { createOperatorRegistry } from './operator-registry.js'
 
 /**
  * 同一 Engine 的 job/loop 建账锁：只覆盖「算编号 + addLoop + addJob」，
@@ -250,20 +252,15 @@ export function assertAllowedOperatorModel({ agentOptions, agent, ctx, services 
 }
 
 export function createOperator({ ctx, engines, config, warn, services = {} }) {
-  const running = new Map()
-  const childEngines = new Map()
-  const childProgress = new Map()
-  // 子会话 → 原生 ctx.jobs 句柄：进度行同步写进原生作业输出环。
-  const nativeHandles = new Map()
-  // 子会话最近动静（tail/runtime 的数据源）：lines + files 各一个环形缓冲。
-  const progress = new Map()
+  // 每个 Engine（父会话）一份独立作用域；运行态不再按 J-1 这种会话内编号全局共用。
+  const registry = createOperatorRegistry({ engines })
   const hasSessionEventBus = typeof ctx?.on === 'function'
 
-  const progressFor = (childId) => {
-    let entry = progress.get(childId)
+  const progressFor = (scope, childId) => {
+    let entry = scope.progress.get(childId)
     if (entry === undefined) {
       entry = { lines: [], files: [], lastAt: null }
-      progress.set(childId, entry)
+      scope.progress.set(childId, entry)
     }
     return entry
   }
@@ -290,9 +287,9 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
   }
 
   /** 把一条 session/event 折成进度行：只认工具调用/结果、助手消息与回合边界。 */
-  const trackChildEvent = (childId, event) => {
-    const entry = progressFor(childId)
-    const nativeHandle = nativeHandles.get(childId) ?? null
+  const trackChildEvent = (scope, childId, event) => {
+    const entry = progressFor(scope, childId)
+    const nativeHandle = scope.nativeHandles.get(childId) ?? null
     entry.lastAt = Date.now()
     const type = event?.type
     if (type === 'tool/call') {
@@ -322,9 +319,12 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
   if (hasSessionEventBus) {
     ctx.on('session/event', (session, event) => {
       const id = String(session?.id ?? '')
-      if (!childProgress.has(id)) return
-      childProgress.set(id, (childProgress.get(id) ?? 0) + 1)
-      trackChildEvent(id, event)
+      const matches = registry.childScopes(id)
+      // 子会话 id 重复登记时不猜归属；真实宿主里子会话 id 全局唯一。
+      if (matches.length !== 1) return
+      const scope = matches[0]
+      scope.childProgress.set(id, (scope.childProgress.get(id) ?? 0) + 1)
+      trackChildEvent(scope, id, event)
     })
   }
 
@@ -343,10 +343,67 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     return subagentProviderName(service, config?.subagentProvider)
   }
 
+  /** 依据失效时保留真实终态与原结果，只把短原因和详情指针挂到 reviewRequired。 */
+  const parkHandoffReview = async ({ engine, jobId, branchId, loopId, text, reason }) => {
+    const at = typeof engine.now === 'function' ? engine.now() : Date.now()
+    const raw = String(text ?? '').trim()
+    let detailRef = null
+    if (typeof engine.storeDetail === 'function') {
+      try {
+        const entry = await engine.storeDetail({
+          text: raw === '' ? `（O-${jobId} 没有文本产出；待复核原因：${reason}）` : ['## 待复核原始报告', raw].join('\n'),
+          kind: 'operator-review',
+          refs: branchId === null ? [jobId] : [jobId, branchId],
+          loops: loopId === null || loopId === undefined ? [] : [loopId],
+          branch: null,
+          jobId,
+        })
+        if (typeof entry?.hash === 'string' && entry.hash !== '') detailRef = entry.hash
+      } catch (error) {
+        warn(`待复核结果留存失败：${error?.message ?? error}`)
+      }
+    }
+    const shortReason = String(reason ?? '').trim().slice(0, 120) || '工作依据已失效'
+    await engine.updateJob(jobId, { reviewRequired: { reason: shortReason, at, detailRef } })
+    await engine
+      .recordAction({
+        action: '待复核',
+        target: `O-${jobId}`,
+        result: shortReason,
+        refs: [jobId, ...(detailRef === null ? [] : [detailRef]), ...(branchId === null ? [] : [branchId])],
+      })
+      .catch(() => undefined)
+    const summary = raw.replace(/\s+/gu, ' ').trim().slice(0, 160)
+    const note = {
+      kind: 'preview',
+      why: 'operator:handoff-conflict',
+      claim: `O-${jobId} 结果待复核：${shortReason}`,
+      question: '要不要先确认当前方向，再决定怎么处理这份结果？',
+      conf: 'low',
+      refs: [jobId, ...(branchId === null ? [] : [branchId])],
+      loops: loopId === null || loopId === undefined ? [] : [loopId],
+      branch: loopId === null || loopId === undefined ? branchId : null,
+      jobId,
+      ...(detailRef === null ? {} : { detailRef }),
+      detail: detailRef !== null
+        ? `待复核原因：${shortReason}；原始结果已留存（详情 ${detailRef}）。`
+        : raw === ''
+          ? `待复核原因：${shortReason}；没有文本产出。`
+          : `待复核原因：${shortReason}；受限摘要：${summary}`,
+    }
+    try {
+      await engine.deliverNote(note)
+    } catch (error) {
+      warn(`待复核预览投递失败：${error?.message ?? error}`)
+    }
+  }
+
   // facts：派发合约依赖的事实卡 id（ink_dispatch.facts，已由调用方校验存在）。
   // 只随 job 记录落账（job.facts，鱼骨线间往来层的推导源 b）；不传就不写这个字段。
   // writeScopes / inbox 同样从 input 原样取（ink_dispatch 把 args 整体交给 start）。
-  const start = async ({ agent, engine, input, branchId = null, facts = null, mode = null, readOnly = false, readOnlyMaterials = [], readOnlyScope = 'materials' }) => {
+  const start = async ({ agent, engine, input, branchId = null, facts = null, mode = null, readOnly = false, readOnlyMaterials = [], readOnlyScope = 'materials', stillCurrent = null }) => {
+    // 显式按 Engine 绑定作用域：所有运行态、子会话映射与收尾都只落在这一份里。
+    const scope = registry.scopeFor(engine, agent?.session?.id)
     // 写范围（P1a）：只有非空时才参与预检，也才落进 job 记录。
     const writeScopes = normalizeWriteScopes(input?.writeScopes)
     const resources = normalizeResources(input?.resources)
@@ -365,7 +422,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
 
     // 只读核验：启动前预留 childId，并在 agent/created 的同步钩子里装 restrict + guard。
     // 不能等 startActivation 返回后再装：首条 prompt 已经提交，准备窗口会暴露工具。
-    let reservedChildId = null
+    const reservedChildId = readOnly || typeof ctx?.on === 'function' ? `session-${randomUUID()}` : null
     let removeAgentHook = null
     let readOnlyInstalled = false
     let materialPaths = null
@@ -380,7 +437,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
       if (typeof ctx?.on !== 'function' || typeof ctx?.get !== 'function') {
         throw new Error('只读核验需要宿主 agent/created 与工具限制能力')
       }
-      const base = agent?.cwd ?? agent?.session?.header?.cwd ?? process.cwd()
+      const base = agent?.cwd ?? agent?.session?.header?.cwd ?? engine.workspace ?? process.cwd()
       if (workspaceReadOnly) {
         try {
           workspaceRoot = realpathSync(resolvePath(String(base)))
@@ -409,7 +466,6 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
           if (!materialPaths.includes(resolved)) materialPaths.push(resolved)
         }
       }
-      reservedChildId = `session-${randomUUID()}`
       removeAgentHook = ctx.on('agent/created', ({ agent: child }) => {
         if (child === undefined || String(child.session?.id) !== reservedChildId) return
         const tools = child.ctx?.tools
@@ -473,6 +529,10 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     const hardTimeoutMs = readMillis(readConfig(config, 'operatorHardTimeoutMs'), softTimeoutMs * 2)
     let jobId
     let loop
+    // 在任何排队与写入前冻结，不能把旧目标配给等待期间出现的新前提。
+    const handoff = branchId !== null || facts?.length || mode === 'inspection' || readOnly
+      ? buildHandoff({ state: engine.state, branchId, facts, input: effectiveInput, mode, now: engine.now?.() ?? Date.now() })
+      : null
     await withStartLock(engine, async () => {
       // 写范围预检（P1a）：先于 addLoop/addJob，冲突就一个字节都不落账。
       if (writeScopes.length > 0) {
@@ -521,6 +581,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
         model: agentOptions ? `${agentOptions.provider}/${agentOptions.model}` : null,
         loopId: loop.id,
         branchId,
+        ...(handoff === null ? {} : { handoff }),
         // 依赖事实随任务落账：不传 facts 时记录形状与现状逐字节一致。
         ...(Array.isArray(facts) ? { facts: facts.map(String) } : {}),
         ...(mode === null ? {} : { mode }),
@@ -547,9 +608,35 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
       /* 动作笔记是增量，失败不影响派发 */
     }
 
-    // 分支上下文切片：Operator 拿到的不是整个对话，是这一段工作需要的前提。
+    // startActivation 前复核：建账/记账期间分支、事实或纠偏若已改变，绝不按旧依据启动。
+    const currentJob = engine.state?.jobs?.get?.(jobId) ?? {
+      id: jobId,
+      loopId: loop.id,
+      branchId,
+      ...(handoff === null ? {} : { handoff }),
+    }
+    const preStartConflict = handoffConflict(engine.state, currentJob) ??
+      (stillCurrent && !stillCurrent() ? '排队期间用户原话或工作范围已更新' : null)
+    if (preStartConflict !== null) {
+      if (typeof removeAgentHook === 'function') removeAgentHook()
+      await engine.updateJob(jobId, { state: 'failed', endedAt: Date.now(), stopReason: 'handoff-conflict' })
+      await engine.closeLoop(loop.id, { reason: 'dispatch:handoff-conflict', by: 'ink' }).catch(() => undefined)
+      await engine
+        .recordAction({
+          action: '依据失效',
+          target: `O-${jobId}`,
+          result: preStartConflict,
+          refs: branchId === null ? [jobId] : [jobId, branchId],
+        })
+        .catch(() => undefined)
+      throw new Error(`派发依据已失效：${preStartConflict}`)
+    }
+
+    // 分支上下文切片：启动 prompt 使用派发时冻结的那份上下文，不从会变的账本现拼。
     let branchSlice = null
-    if (branchId !== null && typeof engine.branchSlice === 'function') {
+    if (handoff !== null) {
+      branchSlice = renderHandoffSlice(engine.state, handoff)
+    } else if (branchId !== null && typeof engine.branchSlice === 'function') {
       try {
         branchSlice = engine.branchSlice(branchId).text
       } catch {
@@ -560,6 +647,14 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     const controller = new AbortController()
     let activation
     try {
+      // delivery:caller 只接管最终回复。DSH 的 send_message 另走 relay，
+      // 会在用户转题后唤起下一步。只收窄本次 Operator，保留原生队友的通信。
+      if (!readOnly && reservedChildId !== null) {
+        removeAgentHook = ctx.on('agent/created', ({ agent: child }) => {
+          if (String(child?.session?.id) !== reservedChildId) return
+          child.ctx?.tools?.restrict?.({ deny: ['send_message'] })
+        })
+      }
       activation = await service.startActivation(
         activationSpec(service, {
           provider,
@@ -571,7 +666,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
             type: 'text',
             text: (draft ? renderDraftPrompt(effectiveInput) : renderContractPrompt(effectiveInput, branchSlice)) +
               (readOnly
-                ? `\n\n## 宿主只读核验（以此为准）\n${readOnlyScopeText}\n${workspaceReadOnly ? '只读查找工作区内项目材料' : '只能使用 read 工具读取这些授权文件'}；其它工具、浏览器、网络、写入和提交全部不可用。验收只要求返回观察与出处，不要复述对话里已有的答案。报告像给同事的便签：先给发现，再列关键证据；不要写过程流水或长报告。`
+                ? `\n\n## 宿主只读核验（以此为准）\n${readOnlyScopeText}\n${workspaceReadOnly ? '只读查找工作区内项目材料' : '只能使用 read 工具读取这些授权文件'}；其它工具、浏览器、网络、写入和提交全部不可用。按材料里的完整名称逐项回答。先给结论并标出位置，再逐字摘录含对象、限定词和动作的最短必要原句。每条摘录单独一行，固定写作「摘录：原句」，最多四条，不加列表符号。问题里的简称不能代替材料里的具体类别。材料未覆盖的类别、没有明说的对象与动作对应关系写未知，不能从提问补齐。不要写过程。`
                 : ''),
           }],
           signal: controller.signal,
@@ -579,7 +674,6 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
         }),
       )
     } catch (error) {
-      if (typeof removeAgentHook === 'function') removeAgentHook()
       await engine.updateJob(jobId, { state: 'failed', endedAt: Date.now(), stopReason: 'start-failed' })
       // 派发记账开环必须一起收尾：否则界面看起来还在等派发。
       await engine.closeLoop(loop.id, { reason: 'dispatch:start-failed', by: 'ink' }).catch(() => undefined)
@@ -592,11 +686,11 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
         })
         .catch(() => undefined)
       throw error
+    } finally {
+      if (typeof removeAgentHook === 'function') removeAgentHook()
     }
 
     if (readOnly) {
-      if (typeof removeAgentHook === 'function') removeAgentHook()
-      removeAgentHook = null
       if (!readOnlyInstalled) {
         try { await activation.dispose?.() } catch { /* best effort */ }
         await engine.updateJob(jobId, { state: 'failed', endedAt: Date.now(), stopReason: 'read-only-unavailable' })
@@ -606,14 +700,15 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     }
     await engine.updateJob(jobId, { childId: String(activation.childId) })
     if (branchId !== null) await engine.attachJobToBranch(branchId, jobId)
-    childEngines.set(String(activation.childId), engine)
-    childProgress.set(String(activation.childId), 0)
-    progress.set(String(activation.childId), { lines: [], files: [], lastAt: null })
+    registry.track(scope)
+    scope.childEngines.set(String(activation.childId), { engine, draft })
+    scope.childProgress.set(String(activation.childId), 0)
+    scope.progress.set(String(activation.childId), { lines: [], files: [], lastAt: null })
 
     // 无进展守夜（SPEC §3.4）：不是「跑太久」，而是「跑着但没动静」。
     // 判据是子会话观测计数有没有新事件（工具结果、回合边界、ink_ask/ink_report 都算），不受父会话闲聊干扰。
     const readObservedSeq = () =>
-      hasSessionEventBus ? (childProgress.get(String(activation.childId)) ?? 0) : engine.state.counters.obs
+      hasSessionEventBus ? (scope.childProgress.get(String(activation.childId)) ?? 0) : engine.state.counters.obs
     const stallMs = Number(readConfig(config, 'operatorStallMs') ?? DEFAULTS.operatorStallMs)
     const stallPollMs =
       stallMs < 30_000 ? Math.max(10, Math.floor(stallMs / 3)) : Math.max(30_000, Math.floor(stallMs / 3))
@@ -661,7 +756,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     const softTimer = setTimeout(() => {
       const job = engine.state.jobs.get(jobId)
       if (job === undefined || job.state !== 'running') return
-      if (running.get(jobId)?.cancelRequested === true) return
+      if (scope.running.get(jobId)?.cancelRequested === true) return
       engine
         .updateJob(jobId, { overdueAt: Date.now() })
         .catch((error) => warn(`超预算记账失败：${error?.message ?? error}`))
@@ -698,7 +793,7 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     }, hardTimeoutMs)
     if (typeof timer.unref === 'function') timer.unref()
 
-    running.set(jobId, { activation, timer, stallTimer, softTimer, engine, agent, cancelRequested: false, cancelReason: null })
+    scope.running.set(jobId, { activation, timer, stallTimer, softTimer, engine, agent, cancelRequested: false, cancelReason: null })
 
     // 把 Operator 作业镜像进宿主原生 ctx.jobs：原生 job_list / job_output / job_kill
     // 与会话面板都能看见并控制它。原生作业只做可见/控制面，结果仍由 Ink 编译后投递。
@@ -732,11 +827,11 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
           label: `O-${jobId} ${String(input.goal ?? '').slice(0, 60)}`,
           owner: ownerId,
           run(handle) {
-            nativeHandles.set(String(activation.childId), handle)
+            scope.nativeHandles.set(String(activation.childId), handle)
             return {
               cancel: (reason) => {
                 nativeCanceled = true
-                void cancel(jobId, { reason: typeof reason === 'string' ? reason : null })
+                void cancelInScope(scope, jobId, { reason: typeof reason === 'string' ? reason : null })
               },
               done: nativeDone,
             }
@@ -756,13 +851,13 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
         void activation.result.then(
           (result) => {
             const stop = result?.stopReason
-            const canceled = nativeCanceled || running.get(jobId)?.cancelRequested === true || stop === 'canceled' || stop === 'aborted'
+            const canceled = nativeCanceled || scope.running.get(jobId)?.cancelRequested === true || stop === 'canceled' || stop === 'aborted'
             settleNative(canceled ? 'killed' : stop === 'completed' ? 'completed' : 'failed', stop)
-            nativeHandles.delete(String(activation.childId))
+            scope.nativeHandles.delete(String(activation.childId))
           },
           (error) => {
             settleNative(nativeCanceled ? 'killed' : 'failed', error?.message ?? error)
-            nativeHandles.delete(String(activation.childId))
+            scope.nativeHandles.delete(String(activation.childId))
           },
         )
         await engine.updateJob(jobId, { nativeJobId: String(nativeJobId) }).catch(() => undefined)
@@ -786,14 +881,11 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
         clearTimeout(softTimer)
         clearInterval(stallTimer)
         // settle 前先读最新 patch：cancelRequested / timeoutAt 可能来自 updateJob，不在闭包里。
-        const entry = running.get(jobId)
+        const entry = scope.running.get(jobId)
         const settledJob = engine.state.jobs.get(jobId)
         const canceled = entry?.cancelRequested === true || settledJob?.cancelRequested === true
         const cancelReason = entry?.cancelReason ?? null
-        running.delete(jobId)
-        childEngines.delete(String(activation.childId))
-        childProgress.delete(String(activation.childId))
-        progress.delete(String(activation.childId))
+        registry.release(scope, jobId, String(activation.childId))
         if (canceled) {
           // 取消优先于一切终态：不编译、不进草稿，只投一条非阻塞预览说明它真的停住了。
           await engine.updateJob(jobId, { state: 'canceled', endedAt: Date.now(), stopReason: 'canceled', stopConfirmed: true })
@@ -899,22 +991,19 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
           state: result?.stopReason === 'completed' ? 'done' : 'failed',
           stopReason: result?.stopReason ?? null,
         }
+        // 编译只负责解释结果。派发依据的有效性由主机在编译前、写入队列内核对。
+        const park = (reason) => parkHandoffReview({ engine, jobId, branchId, loopId: loop.id, text, reason })
+        const conflict = handoffConflict(engine.state, job)
+        if (conflict) return park(conflict)
         const note = await compileResult({ ctx, engine, job, resultText: text, config, warn })
-        if (note?.inquiryJudgment && typeof engine.applyInquiryJudgment === 'function') {
-          await engine.applyInquiryJudgment(note.inquiryJudgment).catch((error) => {
-            warn(`研究结果写回失败：${error?.message ?? error}`)
-          })
-        }
-        await engine.deliverNote(note)
+        const delivered = await engine.deliverNote(note, { fromJob: job })
+        if (delivered?.reviewRequired) await park(delivered.reviewRequired)
       })
       .catch(async (error) => {
         clearTimeout(timer)
         clearTimeout(softTimer)
         clearInterval(stallTimer)
-        running.delete(jobId)
-        childEngines.delete(String(activation.childId))
-        childProgress.delete(String(activation.childId))
-        progress.delete(String(activation.childId))
+        registry.release(scope, jobId, String(activation.childId))
         try {
           await engine.updateJob(jobId, { state: 'failed', endedAt: Date.now(), stopReason: 'settle-threw', stopConfirmed: true })
           await engine
@@ -950,26 +1039,52 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
           warn(`派发失败收尾异常：${inner?.message ?? inner}`)
         }
       })
+      .finally(() => {
+        // 旧工作占用分支期间，新修订的启动信号可能已经被消费。释放后按现状再检查一次。
+        if (branchId === null || typeof engine.onInspection !== 'function') return
+        try {
+          const waiting = engine.dueInspections().find((entry) => entry.id === branchId)
+          if (waiting) engine.onInspection(waiting)
+        } catch (error) {
+          warn(`复查待核验问题失败：${error?.message ?? error}`)
+        }
+      })
 
     return { jobId, loopId: loop.id, childId: String(activation.childId), provider, nativeJobId }
   }
 
-  const list = () => [...running.keys()]
-  const engineForChild = (sessionId) => {
-    const id = String(sessionId)
-    if (childProgress.has(id)) {
-      childProgress.set(id, (childProgress.get(id) ?? 0) + 1)
-    }
-    return childEngines.get(id)
+  const list = () => {
+    const known = registry.allScopes()
+    if (known.length <= 1) return [...(known[0]?.running.keys() ?? [])]
+    return known.flatMap((scope) => {
+      const label = scope.sessionId !== '' ? scope.sessionId : String(scope.engine?.sessionId ?? 'session')
+      return [...scope.running.keys()].map((jobId) => `${label}:${jobId}`)
+    })
   }
 
-  /** 作业运行时视图：最近动静、最近日志行、最近文件与尾部输出；不在跑就是 null。 */
-  const runtime = (jobId) => {
+  const engineForChild = (sessionId, { reporting = false } = {}) => {
+    const id = String(sessionId)
+    const matches = registry.childScopes(id)
+    if (matches.length > 1) {
+      throw new Error(`子会话 ${id} 同时登记在多个 Ink 运行时，拒绝猜测所属会话`)
+    }
+    const scope = matches[0]
+    if (scope === undefined) return undefined
+    if (scope.childProgress.has(id)) {
+      scope.childProgress.set(id, (scope.childProgress.get(id) ?? 0) + 1)
+    }
+    const child = scope.childEngines.get(id)
+    if (reporting && child?.draft) throw new Error('草稿结果只交回草稿区')
+    return child?.engine
+  }
+
+  /** 作业运行时视图（限定在某个 Engine 的作用域内）：不在跑就是 null。 */
+  const inspectInScope = (scope, jobId) => {
     const id = String(jobId ?? '')
-    const entry = running.get(id)
+    const entry = scope.running.get(id)
     if (entry === undefined) return null
     const childId = String(entry.activation?.childId ?? '')
-    const tracked = progress.get(childId)
+    const tracked = scope.progress.get(childId)
     const lines = Array.isArray(tracked?.lines) ? tracked.lines : []
     const files = Array.isArray(tracked?.files) ? tracked.files : []
     return {
@@ -982,11 +1097,11 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     }
   }
 
-  /** 尾部输出：默认最近 20 行，环形缓冲最多 40 行。 */
-  const tail = (jobId, n = 20) => {
-    const entry = running.get(String(jobId ?? ''))
+  /** 尾部输出（限定在某个 Engine 的作用域内）：默认最近 20 行，环形缓冲最多 40 行。 */
+  const tailInScope = (scope, jobId, n = 20) => {
+    const entry = scope.running.get(String(jobId ?? ''))
     if (entry === undefined) return []
-    const tracked = progress.get(String(entry.activation?.childId ?? ''))
+    const tracked = scope.progress.get(String(entry.activation?.childId ?? ''))
     const lines = Array.isArray(tracked?.lines) ? tracked.lines : []
     const count = Math.max(0, Math.floor(Number(n) || 20))
     if (count === 0) return []
@@ -994,12 +1109,13 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
   }
 
   /**
-   * 停住一个在跑的作业：清定时器 → 标 cancelRequested → 释放子会话。
+   * 停住一个在跑的作业（限定在某个 Engine 的作用域内）：
+   * 清定时器 → 标 cancelRequested → 释放子会话。
    * 终态由 activation.result 的 settle 统一收尾（canceled 分支优先，不编译）。
    */
-  const cancel = async (jobId, { reason = null } = {}) => {
+  const cancelInScope = async (scope, jobId, { reason = null } = {}) => {
     const id = String(jobId ?? '')
-    const entry = running.get(id)
+    const entry = scope.running.get(id)
     if (entry === undefined) return { jobId: id, canceled: false, reason: 'not-running' }
     if (entry.cancelRequested === true) return { jobId: id, canceled: false, reason: 'already-canceled' }
     // 宿主没有 dispose 契约时不要假装停住：告诉调用方不支持，任务继续按自己的路径收尾。
@@ -1008,10 +1124,10 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     }
     entry.cancelRequested = true
     entry.cancelReason = reason === null || reason === undefined ? null : String(reason).slice(0, 120)
-    if (entry.softTimer !== undefined) clearTimeout(entry.softTimer)
-    if (entry.timer !== undefined) clearTimeout(entry.timer)
-    if (entry.stallTimer !== undefined) clearInterval(entry.stallTimer)
-    await entry.engine.updateJob(id, { cancelRequested: true })
+    clearTimeout(entry.softTimer)
+    clearTimeout(entry.timer)
+    clearInterval(entry.stallTimer)
+    await entry.engine.updateJob(id, { cancelRequested: true, cancelReason: entry.cancelReason })
     let disposed = false
     try {
       await entry.activation.dispose()
@@ -1022,29 +1138,19 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     return { jobId: id, canceled: true, disposed, stoppedAt: Date.now(), reason: entry.cancelReason }
   }
 
-  /** 作业 id → 所属 Ink 运行时：先看本进程的运行表，再在引擎表里找账本。 */
-  const engineForJob = (jobId) => {
-    const entry = running.get(jobId)
-    if (entry !== undefined) return entry.engine
-    for (const candidate of engines instanceof Map ? engines.values() : []) {
-      if (candidate?.state?.jobs?.has?.(jobId)) return candidate
-    }
-    return undefined
-  }
-
   /**
-   * 纠偏：把一句新要求送回仍然活着的 Operator 子会话（复用宿主 sendMessage）。
-   *  apply='next_step'（默认）只排队，等子会话下一个步骤边界自己读；
-   *  apply='immediate' 再把消息放进 parked 收件箱后打断当前轮（消息不丢，取消收敛后起新轮）。
+   * 纠偏（限定在某个 Engine 的作用域内）：把一句新要求送回仍然活着的 Operator 子会话
+   * （复用宿主 sendMessage）。apply='next_step'（默认）只排队，等子会话下一个步骤边界
+   * 自己读；apply='immediate' 再把消息放进 parked 收件箱后打断当前轮。
    * 已结束的作业不会被唤醒。
    */
-  const steer = async (jobId, message, { apply = 'next_step' } = {}) => {
+  const steerInScope = async (scope, jobId, message, { apply = 'next_step' } = {}) => {
     const id = String(jobId ?? '').trim()
     const text = String(message ?? '').trim()
     if (id === '') throw new Error('纠偏需要 jobId')
     if (text === '') throw new Error('纠偏需要一句话说明要改什么')
     const mode = apply === 'immediate' ? 'immediate' : 'next_step'
-    const engine = engineForJob(id)
+    const engine = scope.engine
     const job = engine?.state?.jobs?.get?.(id)
     if (job === undefined) throw new Error(`没有这个作业：${id}`)
     if (!STEERABLE_JOB_STATES.includes(String(job.state))) {
@@ -1061,9 +1167,9 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     if (mode === 'immediate' && typeof service.interrupt !== 'function') {
       throw new Error('宿主不支持纠偏：没有可用的 subagents.interrupt')
     }
-    const sender = running.get(id)?.agent ?? (() => {
+    const sender = scope.running.get(id)?.agent ?? (() => {
       try {
-        return ctx.get('agents')?.get?.(engine.sessionId)
+        return ctx.get('agents')?.get?.(scope.sessionId !== '' ? scope.sessionId : engine.sessionId)
       } catch {
         return undefined
       }
@@ -1094,5 +1200,45 @@ export function createOperator({ ctx, engines, config, warn, services = {} }) {
     return { jobId: id, messageId, apply: mode }
   }
 
-  return { start, list, runtime, tail, cancel, steer, engineForChild }
+  /** 给每个 Engine 绑定专属能力句柄（index 传给 Engine.jobRuntime）；同一 Engine 复用同一份。 */
+  const jobRuntimeFor = (engine) => {
+    const scope = registry.scopeFor(engine)
+    if (scope.runtime !== null) return scope.runtime
+    scope.runtime = Object.freeze({
+      inspect: (jobId) => inspectInScope(scope, jobId),
+      tail: (jobId, lines) => tailInScope(scope, jobId, lines),
+      cancel: (jobId, options) => cancelInScope(scope, jobId, options),
+      steer: (jobId, message, options) => steerInScope(scope, jobId, message, options),
+    })
+    return scope.runtime
+  }
+
+  // 无作用域旧入口：只在单会话时兼容；多会话时明确拒绝，不扫描账本猜归属。
+  const runtime = (jobId) => {
+    const scope = registry.unscopedScope(jobId, 'runtime')
+    return scope === null ? null : inspectInScope(scope, jobId)
+  }
+
+  const tail = (jobId, n = 20) => {
+    const scope = registry.unscopedScope(jobId, 'tail')
+    return scope === null ? [] : tailInScope(scope, jobId, n)
+  }
+
+  const cancel = async (jobId, options = {}) => {
+    const scope = registry.unscopedScope(jobId, 'cancel')
+    if (scope === null) return { jobId: String(jobId ?? ''), canceled: false, reason: 'not-running' }
+    return cancelInScope(scope, jobId, options)
+  }
+
+  const steer = async (jobId, message, options = {}) => {
+    const id = String(jobId ?? '').trim()
+    const text = String(message ?? '').trim()
+    if (id === '') throw new Error('纠偏需要 jobId')
+    if (text === '') throw new Error('纠偏需要一句话说明要改什么')
+    const scope = registry.unscopedScope(id, 'steer')
+    if (scope === null) throw new Error(`没有这个作业：${id}`)
+    return steerInScope(scope, id, text, options)
+  }
+
+  return { start, list, runtime, tail, cancel, steer, engineForChild, jobRuntimeFor }
 }

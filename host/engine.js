@@ -1,16 +1,11 @@
 /**
- * 一个会话的 Ink 运行时（确定性部分）—— SPEC §3 / §4.3 / §5.6。
- *
- * Batch 2 只做机械可判定的部分：
- *  - 观测：把用户真人与助手最终消息记进 append-only 观测日志（不推思维链/草稿/重试）；
- *  - 老化：按天轴把开环推进到 dormant / folded（不删）；
- *  - 投递：开环进入休眠时生成一条带指针的预览（结尾是开环改写的疑问句），
- *    同一开环最多一条待读；
- *  - L3：把活跃开环 + 收件箱摘要拼成一段后台上下文，供 Mind 每轮看见。
- * 不做叙事、不编写答案、不向对话写内容。
+ * Ink 会话入口。维护 DSH 事件、写入队列与账本，协调讨论、研究、交接和结果送达。
+ * 具体规则和模块边界见 docs/next/ARCHITECTURE.md。
  */
 
-import { realpathSync, readdirSync } from 'node:fs'
+import { currentConnection } from './ink-board.js'
+import { handoffConflict } from './handoff.js'
+import { realpathSync, readdirSync, lstatSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { resolve as resolvePath, sep } from 'node:path'
 
@@ -18,16 +13,22 @@ import { DORMANT_AFTER_DAYS, FOLDED_AFTER_DAYS, LOOP_TYPES, activeLoops, ageLoop
 import { makeItem, selectView } from './inbox.js'
 import { makeNote, validateNote } from './notes.js'
 import { activeFacts, makeFact, validateFact } from './facts.js'
+import { assessDecisionBasisText, isPlainHandoff, classifyConversationClaim, isTrialConsent, resolveClaimBasis, settleConversationClaims, validateSupersession } from './decisions.js'
 import { makeCase, matchCase, matchFacts, similarity } from './cases.js'
 import { buildArchive, makeProposal, settlementDraft, verifyProposal } from './fold.js'
 import { DEFAULTS, readConfig } from './config-defaults.js'
 import { gcDetails, putDetail, readDetail, searchIndex, extractEntities } from './details.js'
-import { describeBranches, makeBranch, renderBranchSlice } from './branches.js'
+import { makeBranch, renderBranchSlice } from './branches.js'
 import { validateContract } from './contract.js'
 import { appendRecord, appendSharedFact, applyRecord, readSharedFactsSince } from './store.js'
 import { buildCandidateNote, compileConversation } from './converse.js'
-import { auditPage as pageAuditRows, collectAuditRows, collectMindRows } from './audit.js'
-import { inquiryContract, judgmentChangesAdvice, makeInquiryObservation, renderInquiryLine, sameInquiry } from './inquiry.js'
+import { auditPage as pageAuditRows, collectAuditRows } from './audit.js'
+import { projectBackstage } from './projection.js'
+import { judgmentChangesAdvice } from './inquiry.js'
+import { hasBlockingJob, inspectionAlreadyHandled, inspectionMatchesInquiry } from './dispatch.js'
+import { markInspectionStarted, recordObservation, updateInspection, updateInquiry } from './research.js'
+import { judgmentMatchesExpected, matchLandedJudgment, readRuntimeContextL3 } from './delivery.js'
+import { assembleMindContext, formatJobLines } from './mind-context.js'
 
 /** 工具返回值必须是无损 JSON：去掉 undefined 之类的不可序列化字段。 */
 export function lossless(value) {
@@ -63,8 +64,9 @@ export function dayLabel(day) {
 }
 
 export class Engine {
-  constructor({ store, sessionId, now = () => Date.now(), config = null, ctx = null, warn = null, modelHint = null, jobRuntime = null }) {
+  constructor({ store, sessionId, workspace = process.cwd(), now = () => Date.now(), config = null, ctx = null, warn = null, modelHint = null, jobRuntime = null }) {
     this.store = store
+    this.workspace = workspace
     this.shared = store.shared ?? null
     this.config = config ?? {}
     this.ctx = ctx
@@ -145,25 +147,31 @@ export class Engine {
       const type = event?.type
       if (type === 'user/message') {
         // 宿主实际落地的 runtime-context：只有这里能证明模型收到了哪一版 L3。
-        if (event.data?.source?.kind === 'runtime-context') {
-          const sections = Array.isArray(event.data.source.sections) ? event.data.source.sections : []
-          const l3 = sections.find((section) => section?.name === 'miopiik:l3')
-          if (l3 !== undefined && typeof l3.text === 'string') {
-            this.l3Landed = {
-              text: l3.text,
-              at: this.now(),
-              seq: event.seq ?? event.data?.seq ?? null,
+        const runtime = readRuntimeContextL3(event)
+        if (runtime !== null) {
+          this.l3Landed = runtime.present
+            ? { text: runtime.text, at: this.now(), seq: runtime.seq }
+            : null
+          this.l3LandedCleared = !runtime.present
+          if (runtime.present) {
+            const match = matchLandedJudgment({
+              text: runtime.text,
+              evaluated: this.l3Injected,
+              version: this.state.l3Version ?? 0,
+              branches: this.state.branches,
+            })
+            if (match !== null) {
+              void this.acknowledgeInquiryJudgment(match.branchId, {
+                revision: match.revision,
+                judgmentKey: match.judgmentKey,
+              }).catch(() => undefined)
             }
-            this.l3LandedCleared = false
-          } else {
-            // 最新完整快照没有 L3 区块：L3 已被清空，不能继续显示前一次文字。
-            this.l3Landed = null
-            this.l3LandedCleared = true
           }
           return
         }
         // 只收真人提示：goal 轮次、时间上下文、审批等系统注入不是用户说的话。
         if (event.data?.source?.kind !== 'user') return
+        this.incomingTopic = ''
         this.lastUserAt = this.now()
         const observedZone = normalizeTimeZone(event.data?.source?.clientTimeZone)
         if (observedZone !== null) this.timeZone = observedZone
@@ -182,6 +190,7 @@ export class Engine {
       } else if (type === 'turn/start') {
         this.turn = event.data?.turn ?? this.turn + 1
       } else if (type === 'turn/end') {
+        this.incomingTopic = ''
         const turn = event.data?.turn ?? this.turn
         this.turn = turn
         this.enqueue(() => this.finishTurn(turn))
@@ -437,7 +446,12 @@ export class Engine {
     return `F-${tag}-${max + 1}`
   }
 
-  async addFact(input) {
+  addFact(input) {
+    return this.enqueue(() => this.appendFactNow(input))
+  }
+
+  // 只在本会话的写队列内调用。队列繁忙不代表当前调用者持有写入权。
+  async appendFactNow(input, options = null) {
     const scope = input.scope === 'workspace' ? 'workspace' : 'session'
     const fact = makeFact({
       // 先给占位；真正的编号在串行边界内分配，避免并发拿同一个。
@@ -453,6 +467,9 @@ export class Engine {
     const errors = validateFact(fact)
     if (errors.length > 0) throw new Error(errors.join('；'))
     fact.scope = scope
+    if (typeof input.sessionId === 'string' && input.sessionId !== '') fact.sessionId = input.sessionId
+    if (Array.isArray(input.basis)) fact.basis = input.basis.map((entry) => ({ ...entry }))
+    if (input.decision !== null && typeof input.decision === 'object') fact.decision = { ...input.decision }
 
     // 不设条数上限，但重复的结论要立刻指出来（这是记事板行为的真正症状）。
     const similar = activeFacts(this.state.facts)
@@ -461,18 +478,86 @@ export class Engine {
       .sort((a, b) => b.score - a.score)
       .slice(0, 3)
 
-    await this.enqueue(async () => {
-      fact.id = scope === 'workspace' ? this.nextWorkspaceFactId() : `F-${this.state.counters.fact + 1}`
-      const record = { op: 'add', fact: { ...fact, scope } }
-      if (scope === 'workspace' && this.shared !== null) {
-        await appendSharedFact(this.shared, record)
-        applyRecord(this.state, 'facts', record)
-      } else {
-        // 会话级：写本会话账本，别的会话看不见。
-        await appendRecord(this.store, 'facts', record)
+    fact.id = scope === 'workspace' ? this.nextWorkspaceFactId() : `F-${this.state.counters.fact + 1}`
+    const requested = options?.supersedes ?? null
+    if (requested !== null) {
+      if (scope === 'workspace') throw new Error('工作区事实不能被单会话对话编译取代')
+      const target = this.state.facts.get(requested)
+      if (target === undefined) throw new Error(`没有这张事实卡: ${requested}`)
+      if (target.stale === true) throw new Error(`事实卡已过期: ${requested}`)
+      if (target.scope === 'workspace' || this.shared?.state?.facts?.has(requested) === true) {
+        throw new Error(`不能取代工作区事实: ${requested}`)
       }
-    })
+      const basisRef = fact.decision?.ref ?? fact.provenance?.[0] ?? ''
+      // 新增与让旧卡失效写在同一条记录里：重放时一步到位，不会出现两个后继或只落一半。
+      const record = {
+        op: 'add',
+        fact: { ...fact, scope },
+        supersedes: requested,
+        at: this.now(),
+        reason: `被对话新结论取代（${fact.id}，依据 ${basisRef}）：${fact.claim}`,
+      }
+      await appendRecord(this.store, 'facts', record)
+    } else if (scope === 'workspace' && this.shared !== null) {
+      const record = { op: 'add', fact: { ...fact, scope } }
+      await appendSharedFact(this.shared, record)
+      applyRecord(this.state, 'facts', record)
+    } else {
+      // 会话级：写本会话账本，别的会话看不见。
+      await appendRecord(this.store, 'facts', { op: 'add', fact: { ...fact, scope } })
+    }
     return { ...fact, similar }
+  }
+
+  reportFromOperator(childId, { claim, evidence, conf }) {
+    return this.enqueue(async () => {
+      const job = childId && this.listJobs().find((j) => String(j.childId ?? '') === childId)
+      if (!job || !['running', 'stalled'].includes(job.state)) throw new Error('报告没有对应的运行任务')
+      if (job.cancelRequested || job.stopConfirmed) throw new Error('任务已收到停止请求')
+      const conflict = handoffConflict(this.state, job)
+      if (conflict) throw new Error(`报告需要复核：${conflict}`)
+      if (!evidence?.trim()) throw new Error('报告必须附带证据')
+      const fact = await this.appendFactNow({
+        claim, conf: conf ?? 'mid', source: 'operator', provenance: [`job:${job.id}`, evidence.trim()],
+      })
+      await this.appendInkContextNow({ at: this.now(), kind: 'fact', text: fact.claim, refs: [fact.id] })
+      return { fact }
+    })
+  }
+
+  // Mind 不能用显式工具绕开 Ink 的用户依据检查，或把一次修订写到旧原话名下。
+  recordUserFact(args) {
+    return this.enqueue(async () => {
+      this.listFacts()
+      const target = args.action === 'add' ? null : this.state.facts.get(args.id)
+      if (target === undefined) throw new Error('没有这张事实卡')
+      const ref = `U-${this.latestUserSeq()}`
+      const cited = (args.provenance ?? []).filter(value => /^U-\d+$/u.test(value))
+      if (cited.some(value => value !== ref)) throw new Error('依据必须来自最新用户原话，不要猜 U 编号')
+      const entry = { status: 'decided', claim: args.claim, refs: [ref] }
+      const observations = this.state.observations
+      const sessionId = this.sessionId
+      const { ok, decision, basis } = classifyConversationClaim({ entry, observations, sessionId })
+      if (!ok || !decision) throw new Error('没有可核实的用户决定，保留原状')
+      if (target) {
+        const check = validateSupersession({ target, decision, observations, sessionId })
+        if (!check.ok) throw new Error(`不能改写原决定：${check.reason}`)
+        if (args.action === 'invalidate') {
+          if (!/撤回|作废|取消|不再|不要了|废弃|删掉|改口/u.test(decision.text)) throw new Error('没有明确撤回依据')
+          await appendRecord(this.store, 'facts', { op: 'invalidate', factId: target.id,
+            at: this.now(), reason: `${ref}：${args.reason ?? '用户撤回'}` })
+          return target
+        }
+      }
+      const supersedes = target?.id ?? null
+      const scope = target ? 'session' : args.scope
+      // 工作区共享摘要不复制整条私有会话和原话。
+      const attribution = scope === 'workspace' ? {} : { basis, decision: { ...decision, supersedes } }
+      return this.appendFactNow({
+        claim: args.claim, source: 'user', scope, conf: args.conf ?? target?.conf,
+        validUntil: args.validUntil ?? target?.validUntil, provenance: [ref], sessionId, ...attribution,
+      }, { supersedes })
+    })
   }
 
   async reviseFact(id, patch) {
@@ -549,6 +634,8 @@ export class Engine {
     // 折叠前去掉连续重复行（历史双写留下的），避免头部出现同一句话两次。
     const merged = []
     for (const item of this.state.inkTail) {
+      // Operator 可在任务未结束时报告。折叠不把有生命周期的事实复制成无来源的永久结论。
+      if (item.kind === 'fact' && item.refs?.some(id => this.state.facts.has(id))) continue
       const line = `- [${item.kind}] ${item.text}`
       if (merged.length > 0 && merged[merged.length - 1] === line) continue
       merged.push(line)
@@ -577,7 +664,9 @@ export class Engine {
 
   /** 给编译用的连续上下文：头部 + 尾部，就是 Ink 的「会话」。 */
   inkContext() {
-    const tail = this.state.inkTail.map((item) => `- [${item.kind}] ${item.text}`).join('\n')
+    const tail = this.state.inkTail
+      .filter(item => item.kind !== 'fact' || !item.refs?.some(id => this.state.facts.get(id)?.stale))
+      .map((item) => `- [${item.kind}] ${item.text}`).join('\n')
     return [this.state.inkHead, tail].filter((part) => part !== '').join('\n')
   }
 
@@ -589,47 +678,17 @@ export class Engine {
    */
   /** Ink 主动只读核验：挂到分支，不占用用户的试做授权。 */
   async applyInspection(inspection) {
-    const branch = this.state.branches.get(inspection?.branch)
-    if (branch === undefined || branch.status !== 'open') return null
-    // 研究问题已为当前修订建立核验时，对话编译顺手产出的旧式 inspection 不能覆盖它，
-    // 否则多材料范围会被单材料替换，界面也会显示错范围。
-    const currentInquiry = branch.inquiry ?? null
-    const existingInspection = branch.inspection ?? null
-    if (
-      currentInquiry !== null &&
-      existingInspection !== null &&
-      existingInspection.inquiryRevision !== undefined &&
-      existingInspection.inquiryRevision === currentInquiry.revision &&
-      inspection.inquiryRevision !== existingInspection.inquiryRevision
-    ) {
-      return null
-    }
-    await this.enqueue(() =>
-      appendRecord(this.store, 'branches', {
-        op: 'inspection',
-        branchId: branch.id,
-        inspection: {
-          reason: inspection.reason ?? '',
-          refs: Array.isArray(inspection.refs) ? inspection.refs : [],
-          materials: Array.isArray(inspection.materials) ? inspection.materials.slice(0, 3) : [],
-          contract: inspection.contract ?? null,
-          ...(typeof inspection.question === 'string' ? { question: inspection.question.slice(0, 160) } : {}),
-          ...(Number.isInteger(inspection.inquiryRevision) ? { inquiryRevision: inspection.inquiryRevision } : {}),
-          ...(inspection.scope === 'workspace' ? { scope: 'workspace' } : {}),
-          at: this.now(),
-        },
-        at: this.now(),
-      }),
-    )
-    const updated = this.state.branches.get(branch.id)
-    if (typeof this.onInspection === 'function') {
+    const result = await updateInspection(this, inspection)
+    if (result === null) return null
+    // 回调只在落账完成后触发；被拒绝的过期/旧式覆盖不会触发。
+    if (result.written && typeof this.onInspection === 'function') {
       try {
-        this.onInspection(updated)
+        this.onInspection(result.branch)
       } catch {
         /* 回调失败不改变判定 */
       }
     }
-    return updated
+    return result.branch
   }
 
   /**
@@ -637,99 +696,33 @@ export class Engine {
    * 工具受限；有材料也不自动升级成写入/命令/联网/真实设备动作。
    */
   async applyInquiry(inquiry) {
-    if (inquiry === null || typeof inquiry !== 'object') return null
-    const branch = this.state.branches.get(inquiry?.branch)
-    if (branch === undefined || branch.status !== 'open') return null
-    const question = typeof inquiry.question === 'string' ? inquiry.question.trim().slice(0, 160) : ''
-    const decisionImpact = typeof inquiry.decisionImpact === 'string' ? inquiry.decisionImpact.trim().slice(0, 160) : ''
-    const refs = Array.isArray(inquiry.refs) ? inquiry.refs.filter((ref) => typeof ref === 'string' && ref.trim() !== '').slice(0, 4) : []
-    if (question === '' || refs.length === 0) return null
-    const effectiveImpact = decisionImpact || '可能改变当前判断'
-    const materials = []
-    for (const value of Array.isArray(inquiry.materials) ? inquiry.materials : []) {
-      const material = typeof value === 'string' ? value.trim().slice(0, 300) : ''
-      if (material !== '' && !materials.includes(material)) materials.push(material)
-      if (materials.length >= 3) break
-    }
-    const existing = branch.inquiry ?? null
-    const same = existing !== null && sameInquiry(existing, { question })
-    // 不同分支各自保留一个研究题即可并行推进，不要求先合并或关闭别的分支。
-    const at = this.now()
-    const scope = typeof inquiry.scope === 'string' ? inquiry.scope.trim().slice(0, 160) : ''
-    const stopWhen = typeof inquiry.stopWhen === 'string' ? inquiry.stopWhen.trim().slice(0, 160) : ''
-    // 只有判断影响、出处、材料或停止条件真的变了，才算新前提；换一种说法不该让证据失效。
-    const premiseChanged =
-      !same ||
-      existing.decisionImpact !== effectiveImpact ||
-      JSON.stringify(existing.refs ?? []) !== JSON.stringify(refs) ||
-      JSON.stringify(existing.materials ?? []) !== JSON.stringify(materials) ||
-      (existing.scope ?? '') !== scope ||
-      (existing.stopWhen ?? '') !== stopWhen
-    if (same && !premiseChanged) {
-      if (existing.question === question) return branch
-      // 仅更新问题表述：保留修订号、结果与已有核验，不重新派发。
-      await this.enqueue(() =>
-        appendRecord(this.store, 'branches', {
-          op: 'inquiry',
-          branchId: branch.id,
-          inquiry: { ...existing, question, at },
-          at,
-        }),
-      )
-      return this.state.branches.get(branch.id)
-    }
-    const revision = existing === null ? 1 : (existing.revision ?? 1) + 1
-    // 逐份校验：只有用户在对话里点名（且落在工作区内）的材料才进入核验；
-    // 没点名的材料保持未知，不会因为同组里有一份合法材料就顺带获得授权。
-    const authorized = materials.filter((material) => this.resolveInspectionMaterial({ branchId: branch.id, material }) !== null)
-    const hasInspectionJob = [...this.state.jobs.values()].some((job) => job.branchId === branch.id && job.mode === 'inspection')
-    const workspaceResearch = materials.length === 0
-    const willInspect = (workspaceResearch || authorized.length > 0) && !hasInspectionJob
-    const record = {
-      question,
-      decisionImpact: effectiveImpact,
-      refs,
-      materials,
-      scope,
-      stopWhen,
-      status: 'open',
-      revision,
-      observation: makeInquiryObservation({
-        recordedAt: at,
-        materialsAuthorized: authorized.length,
-        inspectionAuthorized: willInspect,
-        origin: inquiry.origin === 'ink-compile' ? 'ink-compile' : 'mind',
-      }),
-      at,
-    }
-    await this.enqueue(() => appendRecord(this.store, 'branches', { op: 'inquiry', branchId: branch.id, inquiry: record, at }))
+    const result = await updateInquiry(this, inquiry)
+    if (result === null) return null
     try {
-      this.debugRecord('inquiry-plan', JSON.stringify({ branch: branch.id, revision, question, materials, authorized }))
+      if (result.debug !== null) this.debugRecord('inquiry-plan', JSON.stringify(result.debug))
     } catch {
       // 旁路记录失败不影响问题落账。
     }
-    const updated = this.state.branches.get(branch.id)
-    if (updated !== undefined && updated !== null && willInspect) {
-      const applied = await this.applyInspection({
-        branch: branch.id,
-        reason: `研究：${effectiveImpact}`,
-        refs,
-        materials: authorized,
-        contract: inquiryContract(record),
-        question,
-        inquiryRevision: revision,
-        ...(workspaceResearch ? { scope: 'workspace' } : {}),
-      })
-      if (applied === null) {
-        // 极端竞态下核验没能建立：把观测里的“已授权”改为事实上的 false。
-        await this.recordInquiryObservation(branch.id, { inspectionAuthorized: false })
+    // 回调只在落账完成后触发，且只在本次确实建立了新核验时触发。
+    if (result.inspectionWritten && typeof this.onInspection === 'function') {
+      try {
+        this.onInspection(result.branch)
+      } catch {
+        /* 回调失败不改变判定 */
       }
     }
-    return this.state.branches.get(branch.id)
+    return result.branch
   }
 
   /** 收到研究结果：只记「旧判断 → 证据 → 建议变化 → 仍未知」，不自动改事实。 */
   async applyInquiryJudgment(judgment) {
+    const revision = judgment?.revision ?? this.state.branches.get(judgment?.branch)?.inquiry?.revision
+    if (!Number.isInteger(revision)) return null
+    return this.enqueue(() => this.appendJudgmentNow({ ...judgment, revision }))
+  }
+
+  // 仅从写队列内调用，结论与结果预览使用同一版问题。
+  async appendJudgmentNow(judgment) {
     if (judgment === null || typeof judgment !== 'object') return null
     const branch = this.state.branches.get(judgment?.branch)
     if (branch === undefined || branch.status !== 'open') return null
@@ -760,77 +753,74 @@ export class Engine {
       at,
     }
     const previous = branch.judgment
+    // 新转述可以留在原话里，但不能凭它把有实测出处的结论改成另一条判断。
+    const fromJob = ids => ids?.some(id => /^J-\d+$/u.test(id))
+    if (previous?.revision === record.revision && fromJob(previous.refs) && !fromJob(refs)) {
+      const { user } = resolveClaimBasis(refs, this.state.observations)
+      const newest = user.sort((a, b) => b.seq - a.seq)[0]
+      if (!newest || newest.at < previous.at || !assessDecisionBasisText(newest.text).ok) {
+        this.debugRecord('inquiry-judgment', 'retain-verified-evidence')
+        return null
+      }
+    }
     if (
-      previous !== null && previous !== undefined &&
-      previous.revision === record.revision &&
+      previous?.revision === record.revision &&
       previous.evidence === record.evidence &&
       previous.change === record.change &&
-      previous.verdict === record.verdict
-    ) {
-      return branch
-    }
-    await this.enqueue(() => appendRecord(this.store, 'branches', { op: 'inquiry-judgment', branchId: branch.id, judgment: record, at: record.at }))
-    await this.enqueue(() =>
-      appendRecord(this.store, 'branches', {
-        op: 'inquiry',
-        branchId: branch.id,
-        inquiry: { ...inquiry, status: 'judged', at: record.at },
-        at: record.at,
-      }),
-    )
+      previous.verdict === record.verdict &&
+      previous.unknown === record.unknown &&
+      JSON.stringify(previous.refs) === JSON.stringify(record.refs)
+    ) return branch
+    await appendRecord(this.store, 'branches', {
+      op: 'inquiry-judgment', branchId: branch.id, judgment: record, markJudged: true, at,
+    })
     return this.state.branches.get(branch.id)
   }
 
   /** 把核验观测回填到研究问题记录（旧账本没有 observation 时按空对象合并）。 */
-  async recordInquiryObservation(branchId, patch) {
-    const branch = this.state.branches.get(branchId)
-    if (branch === undefined || branch.inquiry === null || branch.inquiry === undefined) return null
-    const at = this.now()
-    await this.enqueue(() =>
-      appendRecord(this.store, 'branches', {
-        op: 'inquiry-observation',
-        branchId,
-        patch: patch ?? {},
-        at,
-      }),
-    )
-    return this.state.branches.get(branchId)
+  async recordInquiryObservation(branchId, patch, options = {}) {
+    return recordObservation(this, branchId, patch, options)
   }
 
   /** 只读核验任务真正启动后回填：是否启动与从问题落账起的耗时。 */
   async markInquiryInspectionStarted(branchId, { at = this.now(), jobId = null, revision = null } = {}) {
-    const branch = this.state.branches.get(branchId)
-    const inquiry = branch?.inquiry
-    if (inquiry === null || inquiry === undefined || typeof inquiry !== 'object') return null
-    // 迟到的旧修订核验启动不能记到当前问题头上。
-    if (Number.isInteger(revision) && revision !== inquiry.revision) return null
-    const observation = inquiry.observation ?? {}
-    const recordedAt = Number.isFinite(observation.recordedAt)
-      ? observation.recordedAt
-      : Number.isFinite(inquiry.at) ? inquiry.at : null
-    return this.recordInquiryObservation(branchId, {
-      inspectionStarted: true,
-      ...(jobId === null || jobId === undefined ? {} : { inspectionJobId: String(jobId) }),
-      inquiryToInspectionStartMs: recordedAt === null ? null : Math.max(0, at - recordedAt),
-    })
+    return markInspectionStarted(this, branchId, { at, jobId, revision })
   }
 
   /** Mind 已在回复或判断里消化过这份研究结果；之后只在分支详情里看全文，不反复占 L3。 */
-  async acknowledgeInquiryJudgment(branchId) {
+  async acknowledgeInquiryJudgment(branchId, expected = null) {
     const branch = this.state.branches.get(branchId)
     if (branch === undefined || branch.status !== 'open') return null
     const judgment = branch.judgment
     if (judgment === null || judgment === undefined || judgment.acknowledged === true) return branch
-    const at = this.now()
-    await this.enqueue(() =>
-      appendRecord(this.store, 'branches', {
+    if (expected !== null && expected !== undefined && !judgmentMatchesExpected(branch, expected)) return branch
+    let result = branch
+    await this.enqueue(async () => {
+      const current = this.state.branches.get(branchId)
+      if (current === undefined || current.status !== 'open') {
+        result = null
+        return
+      }
+      const currentJudgment = current.judgment
+      if (currentJudgment === null || currentJudgment === undefined || currentJudgment.acknowledged === true) {
+        result = current
+        return
+      }
+      // 自动确认带着具体判断身份进来；写入前在队列里复核，避免覆盖并发到达的新判断。
+      if (expected !== null && expected !== undefined && !judgmentMatchesExpected(current, expected)) {
+        result = current
+        return
+      }
+      const at = this.now()
+      await appendRecord(this.store, 'branches', {
         op: 'inquiry-judgment',
         branchId,
-        judgment: { ...judgment, acknowledged: true, acknowledgedAt: at },
+        judgment: { ...currentJudgment, acknowledged: true, acknowledgedAt: at },
         at,
-      }),
-    )
-    return this.state.branches.get(branchId)
+      })
+      result = this.state.branches.get(branchId)
+    })
+    return result
   }
 
   /** Ink 对活跃意图的明确判断；最多一条，挂到分支上，不发新的通知。 */
@@ -862,16 +852,54 @@ export class Engine {
     return updated
   }
 
+  async recordInkConnection(input) {
+    // Recheck both revisions inside the write queue. A model response may arrive after a topic changed.
+    const write = async () => {
+      const branch = this.state.branches.get(input.from)
+      const target = this.state.branches.get(input.target)
+      if (!branch || !target || branch === target || branch.status !== 'open' || target.status !== 'open') return
+      if (!branch.inquiry || !target.inquiry || branch.inquiry.revision !== input.revision || target.inquiry.revision !== input.targetRevision) return
+      const reason = typeof input.reason === 'string' ? input.reason.trim().slice(0, 140) : ''
+      const refs = [...new Set(Array.isArray(input.refs) ? input.refs : [])].slice(0, 4)
+      if (!reason || !refs.length || !refs.every(ref => this.state.observations.some(
+        e => (e.kind === 'user' || e.kind === 'assistant') && ref === 'U-' + e.seq,
+      ))) return
+      const connection = { target: target.id, reason, refs, revision: input.revision, targetRevision: input.targetRevision }
+      if (JSON.stringify(branch.connection) === JSON.stringify(connection)) return
+      await appendRecord(this.store, 'branches', { op: 'connection', branchId: branch.id, connection, at: this.now() })
+    }
+    return this.enqueue(write)
+  }
+
   async applyConversationCompile(parsed) {
     if (parsed === null || typeof parsed !== 'object') return null
-    if (parsed.trial !== null && typeof parsed.trial === 'object') {
+    const settle = async () => {
+      // 队列内先补读共享事实并在最新状态上复核，晚到的并发编译不会基于旧快照动手。
+      this.listFacts()
+      return settleConversationClaims({
+        claims: parsed.claims ?? [],
+        observations: this.state.observations,
+        sessionId: this.sessionId,
+        facts: this.state.facts,
+        listActiveFacts: () => activeFacts(this.state.facts),
+        sharedFacts: this.shared?.state?.facts ?? null,
+        addFact: (input, options) => this.appendFactNow(input, options),
+        similarity,
+        debug: (reason) => this.debugRecord('conversation-compile', reason),
+      })
+    }
+    const { settled, gated } = await this.enqueue(settle)
+    // 既有任务和独立回执照常流转。单纯交托没有新增问题，不能让编译器据此另起调查。
+    const handoffOnly = isPlainHandoff(this.state.observations.findLast(entry => entry.kind === 'user')?.text)
+    // 事实更正/取代先落账，再触发本轮分支、研究核验、试做与交接，避免带过期前提启动。
+    if (!handoffOnly && parsed.trial !== null && typeof parsed.trial === 'object') {
       await this.applyTrialVerdict(parsed.trial)
     }
     let createdBranch = null
-    if (parsed.workBranch !== null && typeof parsed.workBranch === 'object') {
+    if (!handoffOnly && parsed.workBranch !== null && typeof parsed.workBranch === 'object') {
       createdBranch = await this.createBranchFromCompile(parsed.workBranch)
     }
-    if (parsed.inquiry !== null && typeof parsed.inquiry === 'object') {
+    if (!handoffOnly && parsed.inquiry !== null && typeof parsed.inquiry === 'object') {
       const inquiry = parsed.inquiry.branch === 'new'
         ? { ...parsed.inquiry, branch: createdBranch?.id ?? '', origin: 'ink-compile' }
         : { ...parsed.inquiry, origin: 'ink-compile' }
@@ -880,22 +908,10 @@ export class Engine {
     if (parsed.judgment !== null && typeof parsed.judgment === 'object') {
       await this.applyInquiryJudgment(parsed.judgment)
     }
-    if (parsed.inspection !== null && typeof parsed.inspection === 'object') {
+    if (!handoffOnly && parsed.inspection !== null && typeof parsed.inspection === 'object') {
       await this.applyInspection(parsed.inspection)
     }
-    // 低置信闸门只作用于 claims：拿不准的结论改投收件箱，一条都不静默结算；loops / closedLoops 路径不变。
-    const gated = []
-    const settled = []
-    for (const entry of parsed.claims ?? []) {
-      const status = ['decided', 'evidence', 'suggestion', 'pending', 'constraint'].includes(entry?.status)
-        ? entry.status
-        : 'suggestion'
-      // 缺省/未知状态 = 待确认，不静默落成已定结论。
-      // 待确认/建议只留在对话里，不自动长成开环或事实；用户明确要求时再由 Mind 显式登记。
-      if (status === 'suggestion' || status === 'pending') continue
-      else if (entry?.conf === 'low') gated.push(entry)
-      else settled.push(entry)
-    }
+    if (parsed.connection) await this.recordInkConnection(parsed.connection)
     let lastPreview = null
     for (const entry of gated) {
       lastPreview = await this.deliverNote({
@@ -908,21 +924,6 @@ export class Engine {
         loops: [],
         branch: null,
         newConclusion: true,
-      })
-    }
-    for (const entry of settled) {
-      const sup = typeof entry.supersedes === 'string' ? entry.supersedes.trim() : ''
-      if (/^F-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/u.test(sup) && this.state.facts.has(sup) && this.state.facts.get(sup)?.stale !== true) {
-        await this.invalidateFact(sup, `被对话新结论取代：${entry.claim}`)
-      }
-      const duplicate = this.listFacts().some((existing) => similarity(entry.claim, existing.claim) >= 0.6)
-      if (duplicate) continue
-      await this.addFact({
-        claim: entry.claim,
-        provenance: Array.isArray(entry.refs) && entry.refs.length > 0 ? entry.refs : ['compile:conversation'],
-        conf: entry.conf ?? 'low',
-        source: 'ink',
-        scope: 'session',
       })
     }
     for (const entry of parsed.loops ?? []) {
@@ -993,8 +994,7 @@ export class Engine {
     }
     if (utterances.length === 0) return null
     const facts = this.listFacts()
-      .filter((fact) => fact.stale !== true)
-      .slice(-12)
+      .slice(0, 12)
       .map((fact) => ({ id: fact.id, claim: fact.claim }))
     const loops = this.listLoops()
       .filter((loop) => loop.status === 'active')
@@ -1004,6 +1004,7 @@ export class Engine {
       .filter((branch) => branch.status === 'open')
       .map((branch) => ({
         branch: branch.id,
+        connection: currentConnection(branch, this.state.branches),
         label: branch.label,
         summary: branch.summary,
         intent: branch.intent ?? null,
@@ -1019,6 +1020,8 @@ export class Engine {
     const history = this.relevantHistory(latestUser?.text ?? '', { limit: 8 })
     return {
       turn,
+      userSeq: this.latestUserSeq(),
+      reviewSeqs: [this.latestUserSeq()],
       utterances,
       history,
       contextText: this.inkContext(),
@@ -1041,6 +1044,7 @@ export class Engine {
     return {
       ...existing,
       ...incoming,
+      reviewSeqs: [...new Set([...(existing.reviewSeqs ?? []), ...(incoming.reviewSeqs ?? [])])].slice(-5),
       utterances,
       history,
       // 上下文用最新一次；原话集合保留两轮并集。
@@ -1071,14 +1075,27 @@ export class Engine {
         this._conversationPassBusy = false
         const pending = this._conversationPassPending
         this._conversationPassPending = null
-        if (pending !== null) this.startConversationPass(pending)
+        if (pending !== null) {
+          const fresh = this.buildConversationPassInput(pending.turn)
+          this.startConversationPass(fresh && fresh.userSeq === pending.userSeq
+            ? this.mergeConversationPassInputs(pending, fresh) : pending)
+        }
       })
   }
 
   /** 单独抽出，方便测试「忙时排队」；生产路径仍走 compileConversation。 */
   async runConversationPass(payload) {
     const { utterances, contextText, facts, loops, intents = [], branches = [], history = [], onSkip } = payload
+    // 等待期间分支可能已启动，事实也可能被更正。只带回未处理的用户原话，
+    // 让当前轮结合最新状态重新判断，绝不重放迟到的模型提案。
+    const reviewSeqs = payload.reviewSeqs ?? [payload.userSeq]
+    const prior = new Set([...(this.deferredUsers ?? []), ...reviewSeqs.slice(0, -1)])
+    const deferred = utterances.filter(entry => entry.role === 'user' && prior.has(Number(entry.id.slice(2))))
+    const latest = utterances.find(entry => entry.id === 'U-' + payload.userSeq)
+    const halted = /先别查|不再查|不用查|停止|暂停|撤回|取消|别再查|不许查|先不查|不要查/u.test(latest?.text ?? '')
+    this.deferredUsers = []
     const parsed = await compileConversation({
+      deferred: halted ? [] : deferred,
       ctx: this.ctx,
       engine: this,
       config: this.config,
@@ -1092,24 +1109,52 @@ export class Engine {
       history,
       onSkip,
     })
+    const stale = Number.isInteger(payload.userSeq) && payload.userSeq !== this.latestUserSeq()
+    if (stale) {
+      this.deferredUsers = halted ? [] : [...prior, payload.userSeq].slice(-4)
+    }
     if (parsed === null) return
     this.debugRecord('conversation-compile', `ok:${parsed.claims.length}:${parsed.loops.length}:${(parsed.closedLoops ?? []).length}:history${history.length}`)
+    // 编译前的输入才是这一轮能证明的上下文，不能把迟到的结论自动绑定到新修订。
+    if (stale) {
+      this.debugRecord('conversation-compile', 'outdated-user-turn')
+      // 仍可处理有明确出处的原话。过期的研究、判断与执行提案交由新回合重新评估。
+      return this.applyConversationCompile({ claims: parsed.claims })
+    }
+    if (halted && deferred.length && parsed.inquiry && !parsed.inquiry.refs.includes('U-' + payload.userSeq)) {
+      parsed.inquiry = null
+      parsed.inspection = null
+    }
+    const revisions = new Map(branches.map((b) => [b.branch, b.inquiry?.revision ?? null]))
+    if (parsed.inquiry) {
+      parsed.inquiry.expectedUserSeq = payload.userSeq
+      const { materials, refs } = parsed.inquiry
+      // 复核序号只表示已看过插话。授权仍来自旧原话，不能借此扩大为工作区核验。
+      const source = deferred.find(entry => refs.includes(entry.id))
+      if (source && parsed.inquiry.branch === 'new' && materials.length === 1) {
+        const file = materials[0].replace(/^《([^》]+)》$|^「([^」]+)」$/u, '$1$2')
+        const later = this.state.observations.filter(e => e.kind === 'user' && e.seq > Number(source.id.slice(2)))
+        const aside = /^(?:换个话题|插一句|换个事|说点别的)/u
+        const stop = /不|别|停|撤|先|改|取消|查|读|授权|后台|文件|算了|等等|暂停|[a-z]/iu
+        if (file && !/[\\/]/u.test(file) && (source.text.includes('《' + file + '》') || source.text.includes('「' + file + '」')) &&
+            source.text.split(/\.[a-z0-9]+/iu).length === 2 &&
+            /(?:允许|准许|授权)后台只读/u.test(source.text) &&
+            !/(?:不|未|没)(?:允许|准许|授权)|禁止|先别查|撤回|暂停|取消|如果|假如|之前|同事说|稍后|再查|等我|停止/u.test(source.text) &&
+            later.length && aside.test(later[0].text) &&
+            later.every(e => !stop.test(e.text.replace(aside, '').replace(/别的/g, '')) && !isPlainHandoff(e.text))) {
+          parsed.inquiry.reviewedAtSeq = payload.userSeq
+        }
+      }
+    }
+    if (parsed.inquiry && parsed.inquiry.branch !== 'new' && revisions.has(parsed.inquiry.branch)) {
+      parsed.inquiry.expectedRevision = revisions.get(parsed.inquiry.branch)
+    }
+    if (parsed.judgment && revisions.has(parsed.judgment.branch)) {
+      const revision = revisions.get(parsed.judgment.branch)
+      if (revision === null) parsed.judgment = null
+      else parsed.judgment.revision = revision
+    }
     await this.applyConversationCompile(parsed)
-  }
-
-  /** Extra 展示层：Mind 提交一份 view spec（渲染在「视图」页，不占对话与 L3）。 */
-  async pushWidget(spec) {
-    await this.enqueue(() => appendRecord(this.store, 'widgets', { op: 'show', spec, at: this.now() }))
-    return { ok: true, widgets: this.state.widgets.length }
-  }
-
-  async clearWidgets() {
-    await this.enqueue(() => appendRecord(this.store, 'widgets', { op: 'clear', at: this.now() }))
-    return { ok: true }
-  }
-
-  listWidgets() {
-    return [...this.state.widgets]
   }
 
   /** 只为排障留痕：不进上下文、不进决定账，落 ink-debug 日志。 */
@@ -1346,9 +1391,9 @@ export class Engine {
     }
     const receipt = await this.jobRuntime.cancel(id, { reason })
     await this.recordAction({
-      action: '取消作业',
+      action: receipt?.canceled === true ? '取消作业' : '取消请求未受理',
       target: `O-${id}`,
-      result: reason === null || reason === undefined ? '按请求停住' : String(reason).slice(0, 120),
+      result: receipt?.canceled === true ? '等待终态确认' : String(receipt?.reason ?? '未确认').slice(0, 120),
       refs: [id],
     }).catch(() => undefined)
     return receipt
@@ -1395,34 +1440,10 @@ export class Engine {
 
   /** L3 的在途作业行：独立预算、最多两行，排在简报预算之前。 */
   l3JobLines(now = this.now()) {
-    const out = []
-    let used = 0
-    for (const job of this.liveJobs(now)) {
-      if (job.state === 'running' && job.elapsedSec < 60) continue
-      const minutes = Math.max(1, Math.round(job.elapsedSec / 60))
-      const label = this.shortLabel(job.label, 18)
-      const stop = job.stopAvailable ? '；可取消' : '；无停止入口'
-      const activity = job.lastActivitySecondsAgo === null
-        ? ''
-        : `；最后动静 ${Math.max(0, Math.round(job.lastActivitySecondsAgo / 60))} 分钟前`
-      let line
-      if (job.state === 'stalled') {
-        const idle = Math.max(1, Math.round((job.lastActivitySecondsAgo ?? 0) / 60))
-        line = `[作业] ${job.id}「${label}」${idle} 分钟没新动静，仍在跑${stop}`
-      } else if (job.state === 'timeout') {
-        line = `[作业] ${job.id}「${label}」已超硬预算（${minutes} 分钟），结果可能晚到${stop}`
-      } else if (job.overdueSec > 0) {
-        line = `[作业] ${job.id}「${label}」已跑 ${minutes} 分钟（超预算 ${Math.max(1, Math.round(job.overdueSec / 60))} 分钟）${activity}${stop}`
-      } else {
-        line = `[作业] ${job.id}「${label}」已跑 ${minutes} 分钟${activity}${stop}`
-      }
-      if (line.length > 120) line = `${line.slice(0, 119)}…`
-      if (out.length >= 2) break
-      if (used > 0 && used + line.length > L3_JOB_CHARS) break
-      out.push(line)
-      used += line.length
-    }
-    return out
+    return formatJobLines(this.liveJobs(now), {
+      shortLabel: (text, max) => this.shortLabel(text, max),
+      maxChars: L3_JOB_CHARS,
+    })
   }
 
   /** 缓存键：作业状态/分钟桶变化时，已跑时长才会从回合结束的旧值更新。 */
@@ -1451,7 +1472,7 @@ export class Engine {
    * 投递一条 note。kind=preview 时同时进收件箱；同一开环只保留一条待读，
    * 后来的把前一条标 superseded（SPEC §3.3）。
    */
-  async deliverNote(input, { blocking = false } = {}) {
+  async deliverNote(input, { blocking = false, fromJob = null } = {}) {
     // 长详情不进账本正文：先落详情仓，note 只留指针（SPEC §2.2「账本是数据，上下文只是索引」）。
     let payload = input
     if (typeof input?.detail === 'string' && input.detail.length > DEFAULTS.detailInlineMaxChars) {
@@ -1466,6 +1487,10 @@ export class Engine {
       payload = { ...input, detail: entry.preview, detailRef: entry.hash }
     }
     return this.enqueue(async () => {
+      if (fromJob) {
+        const conflict = handoffConflict(this.state, this.state.jobs.get(fromJob.id) ?? fromJob)
+        if (conflict) return { reviewRequired: conflict }
+      }
       const note = makeNote({
         id: `D-${this.state.counters.note + 1}`,
         epoch: this.state.epoch,
@@ -1474,6 +1499,10 @@ export class Engine {
       })
       const errors = validateNote(note)
       if (errors.length > 0) throw new Error(`note 不成立：${errors.join('；')}`)
+      if (fromJob && input.inquiryJudgment) {
+        const accepted = await this.appendJudgmentNow(input.inquiryJudgment)
+        if (!accepted) return { reviewRequired: '研究问题已变更或结论缺少依据' }
+      }
       await appendRecord(this.store, 'notes', note)
       try {
         await this.appendInkContext({ kind: 'note', text: `${note.kind}｜${note.claim}`, refs: [note.id] })
@@ -1585,348 +1614,29 @@ export class Engine {
 
   /** 给客户端的后台快照（session projection 的 wire view 用）。只放指针与短文本。 */
   backstageSnapshot() {
-    const loops = this.listLoops()
-    const facts = this.listFacts()
-    const view = this.inboxView({ all: false })
-    const running = [...this.state.jobs.values()].filter((job) => job.state === 'running')
-    const tail = (this.state.inkTail ?? []).slice(-12).map((entry) => ({
-      kind: entry.kind,
-      text: String(entry.text ?? '').slice(0, 160),
-      refs: entry.refs ?? [],
-      at: entry.at ?? null,
-    }))
-    const candidates = this.state.notes
-      .filter((note) => note.why === 'compile:conversation')
-      .slice(-5)
-      .map((note) => ({ id: note.id, claim: note.claim, question: note.question ?? null, at: note.at ?? null }))
-    return {
-      inkContext: {
-        head: String(this.state.inkHead ?? '').slice(-2000),
-        headChars: String(this.state.inkHead ?? '').length,
-        headMax: DEFAULTS.inkHeadMaxChars,
-        tail,
-        tailCount: (this.state.inkTail ?? []).length,
+    const now = this.now()
+    return projectBackstage({
+      state: this.state,
+      now,
+      day: this.dayAt(now),
+      defaults: DEFAULTS,
+      stateDir: this.stateDir,
+      sharedPath: this.shared?.path ?? null,
+      l3State: {
+        landed: this.l3Landed,
+        evaluated: this.l3Injected,
+        cleared: this.l3LandedCleared,
       },
-      candidates,
-      // 所见视图的 L3 数据面：与注入 Mind 的 miopiik:l3 同一次装配、同一段原文。
-      l3: (() => {
-        const current = this.l3Snapshot()
-        const landed = this.l3Landed
-        const evaluated = this.l3Injected
-        if (landed === null && this.l3LandedCleared) {
-          return {
-            ...current,
-            text: '',
-            sections: { facts: [], loops: [], inbox: [] },
-            sectionsSource: 'host-cleared',
-            injectedAt: null,
-            landedAt: null,
-            evaluatedAt: evaluated?.generatedAt ?? null,
-            source: 'host-cleared',
-            version: null,
-            currentVersion: this.state.l3Version ?? 0,
-            lagging: current.text !== '',
-          }
-        }
-        const shown = landed ?? evaluated ?? current
-        const text = shown.text ?? ''
-        return {
-          ...(landed !== null && evaluated !== null && evaluated.text === landed.text ? evaluated : current),
-          ...shown,
-          text,
-          injectedAt: landed?.at ?? null,
-          landedAt: landed?.at ?? null,
-          evaluatedAt: evaluated?.generatedAt ?? null,
-          source: landed !== null ? 'host-landed' : evaluated !== null ? 'provider-evaluated' : 'current',
-          sectionsSource: landed !== null
-            ? (evaluated !== null && evaluated.text === landed.text ? 'evaluated' : 'current')
-            : evaluated !== null ? 'evaluated' : 'current',
-          version: shown.version ?? null,
-          currentVersion: this.state.l3Version ?? 0,
-          lagging: text !== current.text,
-        }
-      })(),
-      view: { widgets: this.listWidgets().slice(-3) },
-      epoch: this.state.epoch,
-      day: this.dayAt(this.now()),
-      loops: {
-        active: loops
-          .filter((loop) => loop.status === 'active')
-          .slice(0, 8)
-          .map((loop) => ({ id: loop.id, text: loop.text, type: loop.type })),
-        activeCount: loops.filter((loop) => loop.status === 'active').length,
-        dormant: loops.filter((loop) => loop.status === 'dormant').length,
-        closed: loops.filter((loop) => loop.status === 'closed' || loop.status === 'dropped').length,
-      },
-      facts: {
-        active: facts.length,
-        bytes: facts.reduce((sum, fact) => sum + Buffer.byteLength(`${fact.claim}${(fact.provenance ?? []).join('')}`, 'utf8'), 0),
-        items: facts.slice(0, 12).map((fact) => ({ id: fact.id, claim: fact.claim, conf: fact.conf, source: fact.source, scope: fact.scope ?? 'session' })),
-      },
-      inbox: {
-        pending: view.previews.length + view.hiddenCount,
-        previews: view.previews.map((entry) => ({
-          id: entry.item.id,
-          tier: ['T0', 'T1', 'T2', 'T3'][entry.tier],
-          claim: entry.item.claim,
-          question: entry.item.question,
-        })),
-      },
-      jobs: (() => {
-        const live = this.liveJobs()
-        return {
-          running: live.filter((job) => job.state === 'running').length,
-          live: live.length,
-          items: live.slice(0, 5).map((job) => ({
-            id: job.id,
-            label: job.label,
-            state: job.state,
-            elapsedSec: job.elapsedSec,
-          })),
-        }
-      })(),
-      letter: (() => {
-        const briefing = this.latestBriefing()
-        if (briefing === null) return null
-        const updates = this.state.briefings.filter(
-          (record) => record.kind === 'overnight' && record.afterBriefingAt === briefing.at,
-        )
-        return {
-          day: briefing.day,
-          progress: briefing.progress ?? '',
-          loops: briefing.loops ?? '',
-          running: briefing.running ?? '',
-          drafts: briefing.drafts ?? '',
-          next: briefing.next ?? '',
-          updates: updates.map((update) => ({ at: update.at, text: update.text })),
-        }
-      })(),
-      drafts: {
-        open: this.listDrafts().length,
-        items: this.listDrafts().slice(0, 5).map((draft) => ({ id: draft.id, title: draft.title, conf: draft.conf })),
-      },
-      /**
-       * 鱼骨图的原始数据（客户端只做布局，不做语义判断）：
-       * 主干 = 有用户发言的轮次；分支 = 分叉点、任务、汇回点。
-       */
-      graph: (() => {
-        // 按事件建模：只有分叉、汇回、任务落点产生节点（不按轮次铺格子）。
-        const branches = [...this.state.branches.values()].sort((a, b) => a.createdAt - b.createdAt)
-        const noteById = new Map(this.state.notes.map((note) => [note.id, note]))
-        const events = []
-        const nodes = branches.map((branch) => {
-          const jobs = branch.jobs.map((jobId) => this.state.jobs.get(jobId)).filter((job) => job !== undefined)
-          events.push({ id: `fork:${branch.id}`, kind: 'fork', at: branch.createdAt, branchId: branch.id, turn: branch.forkedAtTurn ?? null })
-          if (branch.status === 'merged' || branch.status === 'abandoned') {
-            events.push({
-              id: `merge:${branch.id}`,
-              kind: branch.status === 'merged' ? 'merge' : 'abandon',
-              at: branch.settledAt ?? branch.updatedAt,
-              branchId: branch.id,
-              turn: branch.mergedAtTurn ?? null,
-            })
-          }
-          for (const job of jobs) {
-            events.push({
-              id: `job:${job.id}`,
-              kind: 'job',
-              at: job.startedAt ?? branch.createdAt,
-              branchId: branch.id,
-              turn: null,
-              jobId: job.id,
-              // 执行层（Operator）的状态：画方形节点、按状态染色
-              state: job.state,
-              label: job.label ?? job.id,
-              stopReason: job.stopReason ?? null,
-            })
-          }
-          const mergeNote = branch.mergedInto === null ? null : noteById.get(branch.mergedInto)
-          return {
-            id: branch.id,
-            label: branch.label,
-            summary: branch.summary,
-            status: branch.status,
-            forkAt: branch.createdAt,
-            mergeAt: branch.status === 'merged' || branch.status === 'abandoned' ? branch.settledAt ?? branch.updatedAt : null,
-            forkTurn: branch.forkedAtTurn ?? null,
-            mergeTurn: branch.mergedAtTurn ?? null,
-            mergedInto: branch.mergedInto ?? null,
-            mergeClaim: mergeNote?.claim ?? null,
-            premise: branch.context?.premise ?? '',
-            quotes: branch.context?.quotes ?? [],
-            facts: branch.context?.facts ?? [],
-            inquiry: branch.inquiry ?? null,
-            judgment: branch.judgment ?? null,
-            inspection: branch.inspection ?? null,
-            jobs: jobs.map((job) => ({
-              id: job.id,
-              label: job.label,
-              state: job.state,
-              stopReason: job.stopReason ?? null,
-              startedAt: job.startedAt ?? null,
-              endedAt: job.endedAt ?? null,
-            })),
-          }
-        })
-        // 线间关系：两条分支依赖同一张事实卡 = 鱼骨的肋骨之间有真实的交接。
-        // 每条分支先算自己的依赖集合，再取两两交集；只有结构 id 匹配，不做语义推断。
-        // 依赖集合是三源并集（SPEC §13.9）：
-        //   a. branch.context.facts —— 开分支 / 补上下文时的手动声明（仍然有效）；
-        //   b. 该分支名下 job 记录的 facts 字段 —— ink_dispatch 派发时随合约声明；
-        //   c. 挂在该分支（note.branch）的笔记 refs 里引用的事实卡 id。
-        const FACT_ID_RE = /^F-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/u
-        const noteFactsByBranch = new Map()
-        for (const note of this.state.notes) {
-          if (typeof note.branch !== 'string' || note.branch === '') continue
-          for (const ref of Array.isArray(note.refs) ? note.refs : []) {
-            const id = String(ref)
-            // 只认 F-* 形状且账本里真实存在的事实卡：悬空指针不算依赖。
-            if (!FACT_ID_RE.test(id) || !this.state.facts.has(id)) continue
-            let set = noteFactsByBranch.get(note.branch)
-            if (set === undefined) {
-              set = new Set()
-              noteFactsByBranch.set(note.branch, set)
-            }
-            set.add(id)
-          }
-        }
-        const depsByBranch = new Map()
-        for (const branch of branches) {
-          const deps = new Set(branch.context?.facts ?? [])
-          for (const jobId of branch.jobs) {
-            const job = this.state.jobs.get(jobId)
-            if (job === undefined || !Array.isArray(job.facts)) continue
-            for (const factId of job.facts) deps.add(String(factId))
-          }
-          const fromNotes = noteFactsByBranch.get(branch.id)
-          if (fromNotes !== undefined) for (const factId of fromNotes) deps.add(factId)
-          depsByBranch.set(branch.id, deps)
-        }
-        const links = []
-        for (let i = 0; i < branches.length; i += 1) {
-          for (let j = i + 1; j < branches.length; j += 1) {
-            const left = depsByBranch.get(branches[i].id)
-            const right = depsByBranch.get(branches[j].id)
-            for (const factId of left) {
-              if (right.has(factId)) {
-                links.push({ kind: 'shared-fact', factId, between: [branches[i].id, branches[j].id] })
-              }
-            }
-          }
-        }
-        events.sort((a, b) => a.at - b.at)
-        // Mind 事件流（SPEC §13.10）：从账本实据推导 Mind 手笔（与 audit 同源账本、
-        // 同「只认可判定字段」纪律），升序、截窗最近 40 条；客户端只做布局与署名呈现。
-        const mindEvents = collectMindRows(this.stateDir, this.shared?.path ?? null)
-        // 左侧脊：真实对话轮次（用户/助手都算），给时间轴一个可读的锚。
-        const turnMap = new Map()
-        for (const entry of this.state.observations) {
-          const turn = entry.turn
-          if (typeof turn !== 'number') continue
-          if (entry.kind !== 'user' && entry.kind !== 'assistant') continue
-          const line = String(entry.text ?? '')
-            .split('\n')
-            .map((part) => part.trim())
-            .find((part) => part !== '')
-          if (line === undefined) continue
-          const existing = turnMap.get(turn)
-          if (existing === undefined) {
-            turnMap.set(turn, { turn, at: entry.at ?? 0, label: line.slice(0, 30), fromUser: entry.kind === 'user' })
-          } else if (!existing.fromUser && entry.kind === 'user') {
-            existing.label = line.slice(0, 30)
-            existing.fromUser = true
-          }
-        }
-        const turnList = [...turnMap.values()].sort((a, b) => a.turn - b.turn)
-        const turns = turnList
-          .slice(-16)
-          .map(({ turn, at, label }) => ({ turn, at, label }))
-        return {
-          turns,
-          // 主干轮次的总数与截断标记：客户端只拿最近 16 轮，但要能知道「还有多少没显示」。
-          turnsTotal: turnList.length,
-          turnsTruncated: turnList.length > 16,
-          events,
-          branches: nodes,
-          links,
-          // Mind 署名动作行（{ id, at, kind, label, refs }，最近 40 条）：鱼骨 Mind 泳道与
-          // 「Mind 最近动作」折叠段共用这一份推导，口径见 SPEC §13.10。
-          mindEvents,
-          counts: {
-            activeLoops: this.listLoops().filter((loop) => loop.status === 'active').length,
-            facts: this.listFacts().length,
-            running: [...this.state.jobs.values()].filter((job) => job.state === 'running').length,
-            drafts: this.listDrafts().length,
-          },
-        }
-      })(),
-      branches: {
-        open: this.listBranches().length,
-        items: this.listBranches()
-          .slice(0, 5)
-          .map((branch) => ({
-            id: branch.id,
-            label: branch.label,
-            summary: branch.summary,
-            jobs: branch.jobs.length,
-            forkedAtTurn: branch.forkedAtTurn,
-          })),
-      },
-      audit: {
-        // 后台流水：完整模式要看得到中间层真正写了什么，不只是结论。
-        notes: this.state.notes
-          .slice(-40)
-          .reverse()
-          .map((note) => ({
-            id: note.id,
-            kind: note.kind,
-            claim: note.claim,
-            at: note.at,
-            why: note.why ?? null,
-            branch: note.branch ?? null,
-            loops: note.loops ?? [],
-            refs: note.refs ?? [],
-            question: note.question ?? null,
-            conf: note.conf ?? null,
-            visibleToUser: note.visibleToUser === true,
-            detail: this.fullDetail(note),
-          })),
-        briefings: this.state.briefings.slice(-6).reverse().map((record) => ({ kind: record.kind ?? 'briefing', day: record.day, at: record.at })),
-        observations: {
-          user: this.state.observations.filter((entry) => entry.kind === 'user').length,
-          assistant: this.state.observations.filter((entry) => entry.kind === 'assistant').length,
-          tool: this.state.observations.filter((entry) => entry.kind === 'tool').length,
-          // 完整模式：中间层看到的对话原文（截断到 600 字，够读，不至于把投影撑爆）。
-          recent: this.state.observations
-            .filter((entry) => entry.kind === 'user' || entry.kind === 'assistant')
-            .slice(-24)
-            .reverse()
-            .map((entry) => ({ kind: entry.kind, at: entry.at ?? 0, turn: entry.turn ?? null, text: String(entry.text ?? '').slice(0, 600) })),
-        },
-        // 事实与分支的变动也进流水：不然「后台做过什么」会漏掉一半。
-        factEvents: [...this.state.facts.values()]
-          .slice(-12)
-          .map((fact) => ({ id: fact.id, claim: fact.claim, at: fact.revisedAt ?? fact.createdAt ?? 0, scope: fact.scope ?? 'session', stale: fact.stale === true })),
-        branchEvents: [...this.state.branches.values()]
-          .slice(-12)
-          .map((branch) => ({ id: branch.id, label: branch.label, status: branch.status, at: branch.settledAt ?? branch.createdAt ?? 0 })),
-        // 执行层（Operator）：契约、派出去的完整提示、以及回来的结果。
-        jobs: [...this.state.jobs.values()]
-          .slice(-10)
-          .reverse()
-          .map((job) => ({
-            id: job.id,
-            label: job.label ?? job.id,
-            state: job.state,
-            branchId: job.branchId ?? null,
-            startedAt: job.startedAt ?? null,
-            endedAt: job.endedAt ?? null,
-            stopReason: job.stopReason ?? null,
-            childId: job.childId ?? null,
-            contract: job.contract ?? null,
-          })),
-      },
-    }
+      listLoops: () => this.listLoops(),
+      listFacts: () => this.listFacts(),
+      inboxView: (input) => this.inboxView(input),
+      l3Snapshot: () => this.l3Snapshot(),
+      liveJobs: (at) => this.liveJobs(at),
+      latestBriefing: () => this.latestBriefing(),
+      listDrafts: () => this.listDrafts(),
+      listBranches: () => this.listBranches(),
+      fullDetail: (note) => this.fullDetail(note),
+    })
   }
 
   /**
@@ -2160,6 +1870,7 @@ export class Engine {
       const citations = [...caseHit.case.citations]
       await this.deliverNote({
         kind: 'answer',
+        question: query.slice(0, 160),
         claim: `答复 Operator（引判例 ${caseHit.case.id}）：${caseHit.case.answer.slice(0, 60)}`,
         why: 'cite:case',
         refs: [...citations, caseHit.case.id, ...jobRefs],
@@ -2182,6 +1893,7 @@ export class Engine {
       const record = await this.recordCase({ question: query, answer: factHit.fact.claim, citations })
       await this.deliverNote({
         kind: 'answer',
+        question: query.slice(0, 160),
         claim: `答复 Operator（引 ${citations.join('、')}）：${factHit.fact.claim.slice(0, 50)}`,
         why: 'cite:fact',
         refs: [...citations, record.id, ...jobRefs],
@@ -2205,6 +1917,7 @@ export class Engine {
       const record = await this.recordCase({ question: query, answer: quoteHit.value, citations })
       await this.deliverNote({
         kind: 'answer',
+        question: query.slice(0, 160),
         claim: `答复 Operator（引 ${quoteHit.citation}）：${quoteHit.value.slice(0, 50)}`,
         why: 'cite:quote',
         refs: [...new Set([...citations, record.id])],
@@ -2477,30 +2190,8 @@ export class Engine {
     return user?.seq ?? 0
   }
 
-  /**
-   * 宿主复核用户同意证据：只认「整句就是确认」或「明确的试做用语」。
-   * 不从长句里抠单字「好/行/对」——「行业好复杂，只是随便聊聊」不是同意。
-   * 同条消息可以先讨论再明确同意。问句不提供授权，拒绝或撤回整条优先。
-   */
   isTrialConsent(text) {
-    const value = String(text ?? '').trim()
-    if (value === '') return false
-    // 「现有项目先别动」是范围限制，不是撤回这次试做；单独一句「先别动。」才是撤回。
-    // 只剥「旧资源 / 既有项目」这类明确对象；不剥「这个小样 / 当前试做」。
-    const scopedTarget = '(?:(?:现有|旧|原|其它|其他|别的)(?:项目|文件|目录|仓库|代码|小样|资源|版本|应用|工具))'
-    const scopedBefore = new RegExp(`${scopedTarget}[^，,。！？!?；;\\n]{0,24}(?:先别|别动|不要|别改)[^，,。！？!?；;\\n]{0,8}`, 'gu')
-    const scopedAfter = new RegExp(`(?:先别|别动|不要|别改)[^，,。！？!?；;\\n]{0,16}${scopedTarget}`, 'gu')
-    const effective = value.replace(scopedBefore, ' ').replace(scopedAfter, ' ')
-    const cancel = /先别急|缓一缓|不行|(?<!可)不可以|等等|算了|不要了|不做了/u
-    // 撤回试做与限制具体做法分开识别。例如「你不要读资料」仍允许授权 Operator 读。
-    const stopTrial = /(?:别|(?<!要)不要|先不|暂不|不再)(?:试|跑|动手|动(?=[。！!，,\s]|$|这|当前|本|临时|现在)|开工|开始|启动|执行|派发|继续|做(?:这|一版|试做|[。！!，,]|$))/u
-    if (cancel.test(effective) || stopTrial.test(effective)) return false
-    // 整句短确认（必须整句，不能是长句里的一个字）。
-    if (/^(行|可以|好|对|嗯|ok|okay)(呀|啊|吧)?[。！!，,\s]*$/iu.test(effective)) return true
-    const sentences = effective.match(/[^。！？!?；;\n]+[。！？!?；;]?/gu) ?? []
-    const tentative = /([？?]\s*$|(吗|呢)[。！!\s]*$|要不要|能不能|可不可以|也许|或许|假如|假设|如果)/u
-    const directive = /(试试|试一试|试一下|试一版|可以试|能做|做吧|开始做|动手|跑一版|开做|做个小样|(?:跑|做)一(?:个|次|版)[^，,。！？!?；;]{0,24}试做)/u
-    return sentences.some((sentence) => !tentative.test(sentence) && directive.test(sentence))
+    return isTrialConsent(text)
   }
 
   /** intent 只由 Mind 写：agreed=true 时盖上「最近一条用户原话」的序号，旧批准不能跨新用户消息生效。 */
@@ -2524,10 +2215,13 @@ export class Engine {
     // 引文不采信模型自报：从 U-n 对应的真实 observation 逐字派生。
     const observations = [...this.state.observations]
     const sourceQuotes = []
+    const sourceRefs = []
     for (const ref of Array.isArray(refs) ? refs : []) {
       const seq = Number(String(ref).replace(/^U-/u, ''))
       const observed = observations.find((entry) => entry.seq === seq)
-      if (observed !== undefined && String(observed.text ?? '').trim() !== '') sourceQuotes.push(String(observed.text))
+      if (!['user', 'assistant'].includes(observed?.kind) || !String(observed.text ?? '').trim()) continue
+      sourceQuotes.push(String(observed.text))
+      sourceRefs.push('U-' + observed.seq)
     }
     if (sourceQuotes.length === 0) return null
     const existing = this.listBranches().find((branch) =>
@@ -2543,6 +2237,7 @@ export class Engine {
       summary: summaryText,
       premise: String(premise ?? '').trim(),
       quotes: [...new Set(sourceQuotes)].slice(0, 3),
+      sourceRefs: [...new Set(sourceRefs)].slice(0, 3),
       forkedAtTurn: forkedAtTurn ?? this.turn,
       createdBy: 'ink',
     })
@@ -2600,7 +2295,7 @@ export class Engine {
     return picked.sort((a, b) => a.seq - b.seq)
   }
 
-  async openBranch({ label, summary = '', forkedAtTurn = null, premise = '', quotes = [], facts = [], intent = null, createdBy = 'mind', forkedFrom = null }) {
+  async openBranch({ label, summary = '', sourceRefs = [], forkedAtTurn = null, premise = '', quotes = [], facts = [], intent = null, createdBy = 'mind', forkedFrom = null }) {
     const text = String(label ?? '').trim()
     if (text === '') throw new Error('分支要有个名字')
     const parentId = forkedFrom === null ? null : String(forkedFrom)
@@ -2619,6 +2314,7 @@ export class Engine {
       branch = makeBranch({
         id: `B-${this.state.counters.branch + 1}`,
         label: text,
+        sourceRefs,
         summary,
         premise,
         forkedAtTurn: forkedAtTurn ?? this.turn,
@@ -2696,7 +2392,7 @@ export class Engine {
    * Ink 主动核验的材质授权：模型自报路径不算授权；必须能回溯到当前分支
    * 的原文引用/前提或已交付任务契约，并在真实路径上确认未越出工作区（含软链接）。
    */
-  resolveInspectionMaterial({ branchId, material, base = process.cwd() }) {
+  resolveInspectionMaterial({ branchId, material, base = this.workspace }) {
     const branch = this.state.branches.get(branchId)
     if (branch === undefined) return null
     let root
@@ -2719,14 +2415,18 @@ export class Engine {
       texts.push(String(entry.text ?? ''))
     }
     const extract = (text) => {
-      const matches = String(text).match(/(?:[A-Za-z0-9_.@~-]+\/)*[A-Za-z0-9_.@~-]+\.(?:html?|md|json|js|ts|tsx|css|txt)/gu) ?? []
-      return matches.map((value) => value.replace(/[),.;:]+$/u, ''))
+      // 不把「旧样本.csv」截成「样本.csv」，也不把有目录的路径退化成任意同名文件。
+      const names = String(text).match(/(?<![\p{L}\p{N}_.@~\/-])(?:[\p{L}\p{N}_.@~-]+\/)*[\p{L}\p{N}_.@~-]+\.(?:rs|html?|md|json|js|ts|tsx|css|txt|csv|tsv)(?![A-Za-z0-9_.\/-])/gu) ?? []
+      return names.map(name => name.replace(/^(?:[\p{Script=Han}]*(?:当前目录下的|同一份)|只读核实|请只读|请查看|请读取|请看|读取|查看)(?=.+\.)/u, ''))
     }
     const allowed = new Set()
     const namedBasenames = new Set()
     for (const text of texts) {
       for (const candidate of extract(text)) {
-        namedBasenames.add(candidate.split('/').pop())
+        if (!candidate.includes('/')) {
+          namedBasenames.add(candidate)
+        }
+        if (candidate.split('/').includes('..')) continue
         try {
           const actual = realpathSync(resolvePath(root, candidate))
           if (actual === root || actual.startsWith(`${root}${sep}`)) allowed.add(actual)
@@ -2741,11 +2441,17 @@ export class Engine {
       const stack = [{ dir: root, depth: 0 }]
       const skip = new Set(['.git', 'node_modules', '.dsh', '.playwright-mcp', 'dist', 'coverage'])
       const found = []
+      let incomplete = false
       while (stack.length > 0 && found.length <= 1) {
         const { dir, depth } = stack.pop()
         if (depth > 4) continue
         let entries
-        try { entries = readdirSync(dir, { withFileTypes: true }) } catch { continue }
+        try {
+          entries = readdirSync(dir, { withFileTypes: true })
+        } catch (error) {
+          if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') incomplete = true
+          continue
+        }
         for (const entry of entries) {
           if (entry.isDirectory()) {
             if (!skip.has(entry.name)) stack.push({ dir: resolvePath(dir, entry.name), depth: depth + 1 })
@@ -2753,24 +2459,55 @@ export class Engine {
             try {
               const actual = realpathSync(resolvePath(dir, entry.name))
               if (actual === root || actual.startsWith(`${root}${sep}`)) found.push(actual)
-            } catch {
-              // 不存在或不可解析的文件不算授权。
+            } catch (error) {
+              // 不存在或不可解析的文件不算授权；权限不明时不能当作唯一同名文件。
+              if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') incomplete = true
             }
           }
         }
       }
+      if (incomplete) return null
       return found.length === 1 ? found[0] : null
     }
-    let actual
-    try { actual = realpathSync(resolvePath(root, String(material))) } catch { actual = null }
+    let requested = String(material)
+    // 模型可能把用户的成对书名号也抄进材料名。只解开原话中的完整文件名，
+    // 同时存在带标点的字面文件时拒绝猜测。仍须通过下面的来源和路径检查。
+    const wrapped = /^(?:《([^《》/\\]+)》|「([^「」/\\]+)」)$/u.exec(requested)
+    if (wrapped) {
+      if (!texts.some(text => text.includes(requested))) return null
+      try {
+        if (lstatSync(resolvePath(root, requested), { throwIfNoEntry: false })) return null
+      } catch { return null }
+      requested = wrapped[1] ?? wrapped[2]
+    }
+    if (requested.split(/[\\/]/u).includes('..')) return null
+    const segments = requested.split(/[\\/]/u)
+    const basename = segments.pop() ?? ''
+    let actual = null
+    let resolutionFailed = false
+    try {
+      actual = realpathSync(resolvePath(root, requested))
+    } catch (error) {
+      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') resolutionFailed = true
+    }
+    // 权限不明或真实路径不可确认时不猜同名字，也不把材料授权扩大到工作区。
+    if (resolutionFailed) return null
     if (actual !== null) {
       if (actual === root || !actual.startsWith(`${root}${sep}`)) return null
       if (allowed.has(actual)) return actual
+      if (namedBasenames.has(basename)) {
+        const named = uniqueBasename(basename)
+        if (named === actual) return named
+      }
+      return null
     }
-    const basename = String(material).split('/').pop()
-    if (namedBasenames.has(basename)) {
+    // 模型给了目录但文件不存在：不能靠同名基名猜另一处的文件。
+    if (segments.length > 0) return null
+    if (namedBasenames.has(basename)) return uniqueBasename(basename)
+    // 模型把用户指定的 src/lib.rs 简写成 lib.rs 时，只能回到同一条已核准路径。
+    if ([...allowed].some(path => path.endsWith(`${sep}${basename}`))) {
       const named = uniqueBasename(basename)
-      if (named !== null && (actual === null || named === actual)) return named
+      if (allowed.has(named)) return named
     }
     return null
   }
@@ -2782,15 +2519,24 @@ export class Engine {
       if (branch.status !== 'open') return false
       const inspection = branch.inspection
       if (inspection === null || typeof inspection !== 'object') return false
+      // 新 premise 必须对应新修订的核验；旧修订核验不能顶替当前问题。
+      if (!inspectionMatchesInquiry(branch)) return false
       const contract = inspection.contract
       if (validateContract(contract).ok !== true) return false
       if (!Array.isArray(inspection.refs) || inspection.refs.length === 0) return false
       // 只认本次检查所依赖的最新用户原话；用户下一句改口/转题后，旧 inspection 失效。
-      if (!inspection.refs.includes(`U-${latestUserSeq}`) || latestUserSeq === 0) return false
+      const reviewed = inspection.scope !== 'workspace' && inspection.materials?.length === 1 &&
+        inspection.reviewedAtSeq === latestUserSeq
+      if (latestUserSeq === 0 || (!reviewed && !inspection.refs.includes('U-' + latestUserSeq))) return false
       const workspaceScope = inspection.scope === 'workspace'
       if (!Array.isArray(inspection.materials) || inspection.materials.length > 3 || (!workspaceScope && inspection.materials.length < 1)) return false
-      // 一个分支只跑一次同类的主动核验，避免每轮重复开任务。
-      return !jobs.some((job) => job.branchId === branch.id && job.mode === 'inspection')
+      // 没有合法材料授权时不能把旧核验或权限不明的情况扩大成工作区研究。
+      if (branch.inquiry?.observation?.inspectionAuthorized === false) return false
+      // 旧任务尚在运行或超时未确认时不得重叠（无 mode 的旧 job/mock 也按分支挡住）；
+      // 同题同一 revision 已启动/已有 job 时不重复。
+      if (hasBlockingJob(jobs, branch.id)) return false
+      if (inspectionAlreadyHandled(branch, jobs)) return false
+      return true
     })
   }
 
@@ -2800,8 +2546,8 @@ export class Engine {
     const latestUser = [...this.state.observations].reverse().find((entry) => entry.kind === 'user')
     // 宿主复核：最新用户原话本身必须像明确的试做同意；旧批准/否定表达都无效。
     if (!this.isTrialConsent(latestUser?.text)) return []
-    const activeStates = new Set(['running', 'stalled', 'timeout', 'paused'])
     return this.listBranches().filter((branch) => {
+      if (branch.status !== 'open') return false
       const intent = branch.intent
       if (intent === null || typeof intent !== 'object' || intent.agreed !== true) return false
       // 批准必须来自最新一条用户原话；用户之后又说「先别动 / 继续聊」都会让旧批准失效。
@@ -2816,8 +2562,8 @@ export class Engine {
       // 同一份批准只派一次；轮次用证据（U-n）去重，重放后可保持幂等。
       const dispatched = branch.trialDispatched
       if (dispatched !== null && dispatched !== undefined && dispatched.evidence === evidence) return false
-      // 只挡在跑的作业，不挡已完成的历史 job：Mind 先派过一轮后，Ink 的试做仍能在下一轮被批准。
-      return !jobs.some((job) => job.branchId === branch.id && activeStates.has(job.state))
+      // 只挡在跑或超时未确认的作业，不挡已完成的历史 job。
+      return !hasBlockingJob(jobs, branch.id)
     })
   }
 
@@ -3273,181 +3019,34 @@ export class Engine {
    * - 分支更新归 [简报]；ID 第一次出现带短标签。
    * - 空就是空串，不制造噪音。
    */
-  renderL3() {
-    const lines = []
-    const today = this.dayAt(this.now())
-    const hardBreak = [...this.state.briefings]
-      .reverse()
-      .find((record) => record.kind === 'hard-break' && record.detectedDay === today)
-    const briefing = this.latestBriefing()
-
-    if (hardBreak !== undefined) {
-      lines.push(`[历史] 上次停在 ${dayLabel(hardBreak.day)}，没有收工简报`)
-      const materials = [...this.state.briefings]
-        .reverse()
-        .find((record) => record.kind === 'auto-materials' && record.day === hardBreak.day)
-      if (materials !== undefined && materials.progress) {
-        lines.push(`[历史] 盘外素材：${this.shortLabel(materials.progress, 40)}`)
-      }
-    } else if (briefing !== null && briefing.day < today) {
-      const handoff = [briefing.progress, briefing.next ? `下步：${briefing.next}` : '']
-        .filter((part) => part !== '')
-        .join('；')
-      lines.push(`[历史] 交接简报（${dayLabel(briefing.day)}）：${this.shortLabel(handoff || '（简报没有留下下一句）', 90)}`)
-      const updates = this.state.briefings.filter(
-        (record) => record.kind === 'overnight' && record.afterBriefingAt === briefing.at,
-      )
-      if (updates.length > 0) {
-        lines.push(`[历史] 隔夜更新：${updates.map((update) => this.shortLabel(update.text, 40)).join('；')}`)
-      }
-    } else {
-      const lastObserved = this.state.observations[this.state.observations.length - 1]
-      const lastDay = lastObserved !== undefined && Number.isFinite(lastObserved.day) ? lastObserved.day : today
-      if (today - lastDay >= 1) {
-        lines.push(`[历史] 上次对话停在 ${dayLabel(lastDay)}，没有收工简报`)
-        // 没有 hard-break 记录时也要把盘外素材带出来，不能让它变成死记录。
-        const materials = [...this.state.briefings]
-          .reverse()
-          .find((record) => record.kind === 'auto-materials' && record.day === lastDay)
-        if (materials !== undefined && materials.progress) {
-          lines.push(`[历史] 盘外素材：${this.shortLabel(materials.progress, 40)}`)
-        }
-      }
-    }
-
-    const opening = hardBreak !== undefined || (briefing !== null && briefing.day < today)
-    if (opening) {
-      // 跨天交接只带短索引：Mind 听到「继续昨天那个」时能对上号，再按需查明细。
-      const open = this.listLoops().filter((loop) => loop.status === 'active').slice(0, 4)
-      if (open.length > 0) {
-        const all = this.listLoops().filter((loop) => loop.status === 'active').length
-        const suffix = all > open.length ? ` 等 ${all} 条；ink_loops list` : ''
-        lines.push(`[历史] 未结：${open.map((loop) => `${loop.id}（${loop.type}）`).join('、')}${suffix}`)
-      }
-    }
-    const starred = [...this.state.inbox.values()].filter((item) => item.status === 'starred')
-    if (opening && starred.length > 0) {
-      lines.push(`[历史] 星标 ${starred.length} 条：${starred.slice(0, 3).map((item) => this.formatRef(item.id)).join('、')}`)
-    }
-
-    // 需你决定：阻塞、收工与折叠。低置信结论随简报留待核对。
-    const today2 = this.dayAt(this.now())
-    const wroteToday = this.state.briefings.some(
-      (record) => record.day === today2 && (record.kind === undefined || record.kind === null),
-    )
-    const closing = [...this.state.briefings]
-      .reverse()
-      .find((record) => record.kind === 'closing-signal' && record.day === today2)
-    if (closing !== undefined && !wroteToday) {
-      lines.push(`[需你决定] 这次对话像是在收工：要写交接吗？（「${this.shortLabel(closing.quote, 20)}」）`)
-    }
-    const pendingFold = this.pendingFold()
-    if (pendingFold !== null) {
-      lines.push(`[需你决定] 折叠提案 ${pendingFold.id}：档案 ${pendingFold.archive.trim().length} 字，牵动开环 ${pendingFold.settlements.length} 条；要审吗？`)
-    }
-    const allUnread = [...this.state.inbox.values()].filter((item) => item.status === 'unread')
-    const activeLoopIds = new Set(activeLoops(this.listLoops()).map((loop) => loop.id))
-    const notesById = new Map(this.state.notes.map((note) => [note.id, note]))
-    const decisions = []
-    const updates = []
-    for (const raw of allUnread) {
-      const item = this.inboxItemWithBranch(raw)
-      if (item.blocking) decisions.push(item)
-      else updates.push(item)
-    }
-    const viewOptions = { currentEpoch: this.state.epoch, activeLoopIds }
-    const inboxLine = (item) => {
-      const branch = item.branchId ? ` · ${this.formatRef(item.branchId)}` : ''
-      const prior = notesById.get(item.noteId)?.contradiction?.utteranceId
-      const correction = prior ? ` · 待核对先前说法 ${prior}` : ''
-      const question = item.question === null ? '' : ` → ${this.shortLabel(item.question, 40)}`
-      return `${item.id}「${this.shortLabel(item.claim, 60)}」${branch}${correction}${question}`
-    }
-    const decisionView = selectView(decisions, viewOptions)
-    for (const { item } of decisionView.previews) lines.push(`[需你决定] ${inboxLine(item)}`)
-    if (decisionView.hiddenCount > 0) {
-      lines.push(`[需你决定] …还有 ${decisionView.hiddenCount} 条未展开；ink_inbox list`)
-    }
-
-    // 在途作业：独立 180 字预算，不被后面的简报预算挤掉；最多两行。
-    for (const line of this.l3JobLines()) lines.push(line)
-
-    // Ink 的「看似已解」提示：必须真的进 L3 文本，否则 Ink 的判断永远送不到 Mind。
-    const suggested = activeLoops(this.listLoops()).filter((loop) => loop.suggestedClose === true)
-    if (suggested.length > 0) {
-      const shown = suggested.slice(0, 2)
-      const suffix = suggested.length > shown.length ? ` 等 ${suggested.length} 条` : ''
-      lines.push(`[简报] 看似已解：${shown.map((loop) => `${loop.id}「${this.shortLabel(loop.text, 16)}」`).join('、')}${suffix}；确认后 ink_loops close 或 drop`)
-    }
-    const latestUserSeq = this.latestUserSeq()
-    const research = [...this.state.branches.values()].find((branch) => {
-      if (branch.status !== 'open' || branch.inquiry === null || branch.inquiry === undefined) return false
-      if (!['open', 'judged'].includes(branch.inquiry.status)) return false
-      const judgment = branch.judgment
-      if (judgment !== null && judgment !== undefined && judgment.revision === branch.inquiry.revision) {
-        return judgment.acknowledged !== true
-      }
-      // 无结果的开放问题只在仍与当前原话相关时出现；用户换话题后留在分支里，不追着刷屏。
-      return Array.isArray(branch.inquiry.refs) && branch.inquiry.refs.includes(`U-${latestUserSeq}`)
+  renderL3(topic = '') {
+    const loops = this.listLoops()
+    const context = assembleMindContext({
+      today: this.dayAt(this.now()),
+      observations: topic === '' ? this.state.observations
+        : [...this.state.observations, { kind: 'user', text: topic }],
+      briefings: this.state.briefings,
+      loops,
+      branches: this.state.branches,
+      jobs: this.state.jobs,
+      notes: this.state.notes,
+      inbox: [...this.state.inbox.values()].map((item) => this.inboxItemWithBranch(item)),
+      inkHead: this.state.inkHead,
+      inkTail: this.state.inkTail,
+      epoch: this.state.epoch,
+      pendingFold: this.pendingFold(),
+      idle: this.idleSignal(),
+      jobLines: this.l3JobLines(),
+      shortLabel: (text, max) => this.shortLabel(text, max),
+      formatRef: (id) => this.formatRef(id),
+      dayLabel,
+      maxLines: MAX_L3_LINES,
+      briefChars: L3_BRIEF_CHARS,
     })
-    if (research !== undefined) {
-      const line = renderInquiryLine(research)
-      if (line !== '') lines.push(this.shortLabel(line, 132))
-    }
-
-    // 先看可接回对话的结果，再看动作与分支状态。Mind 可以决定何时打开或缓读。
-    let briefChars = 0
-    let hiddenBrief = 0
-    const pushBrief = (line) => {
-      if (briefChars > 0 && briefChars + line.length > L3_BRIEF_CHARS) {
-        hiddenBrief += 1
-        return false
-      }
-      lines.push(line)
-      briefChars += line.length
-      return true
-    }
-    const updateView = selectView(updates, viewOptions)
-    // 参考信号：安静时长由 Mind 判断要不要在话题间隙提起；不生成收件箱提醒。
-    const idle = this.idleSignal()
-    if (idle !== null) {
-      pushBrief(`[参考] 已安静约 ${idle.minutes} 分钟${idle.loop === null ? '' : `；还悬着 ${idle.loop.id}「${idle.loop.text}」`}；要不要提起由你判断`)
-    }
-    // 上下文余量：只在接近容量边界时提示，避免变成常驻噪音。
-    const headChars = String(this.state.inkHead ?? '').length
-    const tailCount = (this.state.inkTail ?? []).length
-    if (headChars >= DEFAULTS.inkHeadMaxChars * 0.75 || tailCount >= DEFAULTS.inkTailLimit * 0.75) {
-      pushBrief(`[参考] Ink 上下文接近上限：head ${headChars}/${DEFAULTS.inkHeadMaxChars} 字，tail ${tailCount}/${DEFAULTS.inkTailLimit} 条；必要时先折叠`)
-    }
-    for (const { item } of updateView.previews) pushBrief(`[简报] ${inboxLine(item)}`)
-    const actions = (this.state.inkTail ?? []).filter((entry) => entry.kind === 'action').reverse()
-    for (const entry of actions) {
-      const refs = (entry.refs ?? [])
-        .map((id) => this.formatRef(id))
-        .filter((text) => text !== '')
-        .slice(0, 2)
-      pushBrief(`[简报] ${this.shortLabel(entry.text, 80)}${refs.length > 0 ? ` · ${refs.join('、')}` : ''}`)
-    }
-    const branches = [...this.state.branches.values()]
-    const branchLines = describeBranches(
-      branches,
-      [...this.state.jobs.values()],
-      { max: branches.length },
-    )
-    for (const line of branchLines) pushBrief(`[简报] ${line}`)
-    const hiddenInbox = updateView.hiddenCount
-    if (hiddenBrief + hiddenInbox > 0) {
-      lines.push(`[简报] …还有 ${hiddenBrief + hiddenInbox} 条未展开；ink_status / ink_inbox list`)
-    }
-
-    let visible = lines.slice(0, MAX_L3_LINES)
-    if (lines.length > MAX_L3_LINES) {
-      visible = lines.slice(0, MAX_L3_LINES - 1)
-      visible.push(`[简报] …还有 ${lines.length - (MAX_L3_LINES - 1)} 行未展开；ink_status`)
-    }
     return {
-      text: visible.length === 0 ? '' : visible.join('\n'),
+      text: context.text,
       generatedAt: this.now(),
+      judgmentReceipts: context.judgmentReceipts,
       sections: {
         facts: this.listFacts().map((fact) => ({
           id: fact.id,
@@ -3456,60 +3055,51 @@ export class Engine {
           source: fact.source,
           scope: fact.scope ?? 'session',
         })),
-        loops: activeLoops(this.listLoops()).map((loop) => ({
+        loops: activeLoops(loops).map((loop) => ({
           id: loop.id,
           text: loop.text,
           type: loop.type,
           closureCondition: loop.closureCondition,
           suggestedClose: loop.suggestedClose === true,
         })),
-        inbox: this.inboxView({ all: false }).previews.map((entry) => ({
-          id: entry.item.id,
-          tier: ['T0', 'T1', 'T2', 'T3'][entry.tier],
-          claim: entry.item.claim,
-          question: entry.item.question,
-        })),
+        inbox: context.inboxSection,
         jobs: this.liveJobs().slice(0, 5),
-        inquiries: [...this.state.branches.values()]
-          .filter((branch) => branch.status === 'open' && branch.inquiry !== null && branch.inquiry !== undefined)
-          .map((branch) => ({ branch: branch.id, ...branch.inquiry, judgment: branch.judgment ?? null })),
+        inquiries: context.inquirySection,
       },
     }
   }
 
-  /** 预装配：回合结束后调用；下一轮优先用这份，不在请求装配时现算。 */
-  prepareL3() {
-    const fresh = this.renderL3()
-    this.l3Prepared = {
-      ...fresh,
+  /** L3 快照戳：版本/日期/空闲/作业分钟桶/用户序变化都会让预装配失效。 */
+  l3Stamp() {
+    return {
       version: this.state.l3Version ?? 0,
       day: this.dayAt(this.now()),
       idleBucket: this.idleSignal()?.bucket ?? null,
       jobsBucket: this.l3JobsBucket(),
       userSeq: this.latestUserSeq(),
     }
+  }
+
+  /** 预装配：回合结束后调用；下一轮优先用这份，不在请求装配时现算。 */
+  prepareL3() {
+    this.l3Prepared = { ...this.renderL3(), ...this.l3Stamp() }
     return this.l3Prepared
   }
 
   /** 取当前可用的 L3：预装配快照版本匹配就用它；否则现算一次（首轮无快照 / 有变更）。 */
   l3Snapshot() {
-    const version = this.state.l3Version ?? 0
-    const day = this.dayAt(this.now())
-    const idleBucket = this.idleSignal()?.bucket ?? null
-    const jobsBucket = this.l3JobsBucket()
-    const userSeq = this.latestUserSeq()
+    const stamp = this.l3Stamp()
     if (
       this.l3Prepared !== null &&
-      this.l3Prepared.version === version &&
-      this.l3Prepared.day === day &&
-      (this.l3Prepared.idleBucket ?? null) === idleBucket &&
-      (this.l3Prepared.jobsBucket ?? null) === jobsBucket &&
-      (this.l3Prepared.userSeq ?? 0) === userSeq
+      this.l3Prepared.version === stamp.version &&
+      this.l3Prepared.day === stamp.day &&
+      (this.l3Prepared.idleBucket ?? null) === stamp.idleBucket &&
+      (this.l3Prepared.jobsBucket ?? null) === stamp.jobsBucket &&
+      (this.l3Prepared.userSeq ?? 0) === stamp.userSeq
     ) {
       return this.l3Prepared
     }
-    const fresh = this.renderL3()
-    this.l3Prepared = { ...fresh, version, day, idleBucket: this.idleSignal()?.bucket ?? null, jobsBucket, userSeq }
+    this.l3Prepared = { ...this.renderL3(), ...stamp }
     return this.l3Prepared
   }
 
@@ -3518,22 +3108,19 @@ export class Engine {
   }
 
   /** L3 原文（prompt.js 注入 miopiik:l3 用的就是它）：空着就是空串，不制造噪音。 */
+  // pre-step 里的待送达文本仅用于选题，绝不落成 U-n、决定或授权。
+  previewTopic(messages) {
+    const user = messages?.findLast?.(message => message?.source?.kind === 'user')
+    this.incomingTopic = textOf(user?.content)
+  }
+
   l3Text() {
-    const snapshot = this.l3Snapshot()
-    // prompt.js 每轮注入的就是这一版；「所见」页面读注入版本，不读当前后台。
+    const snapshot = this.incomingTopic
+      ? { ...this.renderL3(this.incomingTopic), ...this.l3Stamp() }
+      : this.l3Snapshot()
+    // prompt.js 每轮求值的就是这一版；「所见」页面读注入版本，不读当前后台。
+    // 求值不是交付：自动确认只在宿主 runtime-context 真正落地后由 observe 触发。
     this.l3Injected = snapshot
-    // 结果一旦真正注入 L3，就视为已送达 Mind；不再要求 Mind 额外调工具确认。
-    const surfaced = [...this.state.branches.values()].find(
-      (branch) => branch.status === 'open' && branch.judgment !== null && branch.judgment !== undefined && branch.judgment.revision === branch.inquiry?.revision && branch.judgment.acknowledged !== true && renderInquiryLine(branch) !== '',
-    )
-    if (surfaced !== undefined && this._autoAckingJudgment !== surfaced.id) {
-      this._autoAckingJudgment = surfaced.id
-      void this.acknowledgeInquiryJudgment(surfaced.id)
-        .catch(() => undefined)
-        .finally(() => {
-          if (this._autoAckingJudgment === surfaced.id) this._autoAckingJudgment = null
-        })
-    }
     return snapshot.text
   }
 

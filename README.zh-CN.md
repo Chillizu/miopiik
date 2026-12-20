@@ -2,7 +2,7 @@
 
 <img src="icon.svg" width="96" alt="MiOpIIk Agent 图标">
 
-**Version 0.4.2**（正式版） · 简体中文 · [English](README.md)
+**Version 0.5.0**（正式版） · 简体中文 · [English](README.md)
 
 MiOpIIk Agent（`miopiik-dsh`）为 DeepSeek Harness（DSH）Web 提供后台任务和对话记忆。你可以继续讨论界面设计，同时让 Operator 在后台核查项目文件。结果会在谈到相关问题时带回同一段对话。
 
@@ -10,17 +10,25 @@ MiOpIIk Agent（`miopiik-dsh`）为 DeepSeek Harness（DSH）Web 提供后台任
 - **Ink** 维护上下文、决定和未结事项，协调后台试做与只读核验。
 - **Operator** 按限定范围的契约执行，将结果或问题交回 Ink。
 
-会话的 **MiOpIIk** 页面用鱼骨展示分支、用所见展示上下文、用流水展示账本。右侧 **Ink** 面板显示待处理事项和近期结果。[MiOpIIk IUI](https://github.com/Chillizu/miopiik-iui) 是单独安装的聊天表现层插件。
+打开会话的 **MiOpIIk** 页面即可查看 Ink 工作台，了解哪些问题正在核查、依据来自哪里、哪些结论仍待确认。想改方向，直接在聊天里说。鱼骨、所见和流水保留在诊断入口。[MiOpIIk IUI](https://github.com/Chillizu/miopiik-iui) 是单独安装的聊天表现层插件。
+
+## 试一次中途改口
+
+> 请让后台只读核对清单.txt 里哪些展品允许公开。我们先想一个四字标题。
+
+> 改一下，这次只考虑电子票根。别改文件。
+
+Ink 可以在讨论期间协调核查。回来问“哪些有原文依据？”即可接着讨论。模型可能漏掉改口或延迟启动核查，重要决定请对照原文和任务回执。
 
 ## 安装
 
-使用 Node.js 23.6 及以上版本及 DSH Web profile。已验证的 DSH 版本为 `0.3.0-rc.1`（最新发布版，已适配并实机装载）与 `0.2.2-rc.1`（运行回归）。
+需要 Node.js 23.6 或更高版本和 DSH Web。本版在 DSH 0.3.0-rc.2 上实测。
 
 ```sh
-dsh plugin --profile <profile> add miopiik-dsh@0.4.2
+dsh plugin --profile <profile> add miopiik-dsh@0.5.0
 ```
 
-也可以从 [GitHub 发布](https://github.com/Chillizu/miopiik/releases/tag/miopiik-agent-v0.4.2)下载 `miopiik-dsh-0.4.2.tgz` 和 `SHA256SUMS.txt`，运行 `sha256sum -c SHA256SUMS.txt`，再把包路径交给 `dsh plugin --profile <profile> add`。通过 DSH Discover 安装时，先启用自定义插件索引，再添加 [MiOpIIk 索引](https://raw.githubusercontent.com/Chillizu/miopiik-iui/main/dsh-index.json)。
+也可以从 [GitHub 发布](https://github.com/Chillizu/miopiik/releases/tag/miopiik-agent-v0.5.0)下载 `miopiik-dsh-0.5.0.tgz` 和 `SHA256SUMS.txt`，运行 `sha256sum -c SHA256SUMS.txt`，再把包路径交给 `dsh plugin --profile <profile> add`。通过 DSH Discover 安装时，先启用自定义插件索引，再添加 [MiOpIIk 索引](https://raw.githubusercontent.com/Chillizu/miopiik-iui/main/dsh-index.json)。
 
 安装、升级或运行 `dsh plugin --profile <profile> remove miopiik-dsh` 卸载后，重启目标 DSH 进程。回滚时在同一 profile 安装历史版本。
 

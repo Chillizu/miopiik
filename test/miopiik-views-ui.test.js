@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { sample } from '../docs/next/canvas/sample.mjs'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -148,6 +149,7 @@ function makeReactStub() {
       if (!cells.has(key)) cells.set(key, { value: { current: initial } })
       return cells.get(key).value
     },
+    useLayoutEffect(fn) { fn() },
     useEffect(fn) {
       fn()
       return () => {}
@@ -188,7 +190,7 @@ function slotByName(slots, name) {
 }
 
 /** 装载 client.js 并把会话视图跑起来；remote 形参接管命令通道。 */
-function loadViews({ snapshot, remote } = {}) {
+function loadViews({ snapshot, remote, diagnostics = true } = {}) {
   const source = readFileSync(clientPath, 'utf8')
   let module
   const sandbox = { console }
@@ -230,8 +232,17 @@ function loadViews({ snapshot, remote } = {}) {
     },
   })
 
-  const walk = () =>
+  const render = () =>
     stub.render(slotByName(slots, 'conversation.view').render({ sessionId: 'session-1', useProjection: () => snapshot }))
+  // Legacy view tests start in the diagnostics surface.
+  let enterDiagnostics = diagnostics
+  const walk = () => {
+    const nodes = render()
+    if (!enterDiagnostics) return nodes
+    enterDiagnostics = false
+    buttonByText(nodes, 'board.inspect').props.onClick()
+    return render()
+  }
   return { plugin, slots, stub, walk, source }
 }
 
@@ -1463,4 +1474,305 @@ test('MIO-44：每个 locale 的 key 只声明一次，英文页签/右栏不被
     assert.ok(line !== null, `英文 locale 缺 ${key}`)
     assert.doesNotMatch(line[1], /[\u4e00-\u9fff]/u, `${key} 不应是中文：${line[1]}`)
   }
+})
+
+test('Ink 工作台默认展示线索，原话可读，关联可跟进，旧诊断可返回', () =>
+  sample(({ engine, empty, third }) => {
+    const show = snapshot => loadViews({ snapshot, diagnostics: false })
+    assert.match(textOf(show(empty).walk()), /board.empty/)
+    const view = show(engine.backstageSnapshot())
+    const nodes = view.walk()
+    assert.equal(nodes.filter(n => n.props?.['data-ink-pin']).length, 7)
+    assert.equal(buttonByText(nodes, 'tab.graph'), undefined)
+    byAttr(nodes, 'data-ink-pin', 'link').props.onClick()
+    assert.ok(byAttr(view.walk(), 'data-ink-detail', 'link'))
+    assert.match(textOf(view.walk()), new RegExp(third + ' · board.user'))
+    buttonByText(view.walk(), 'board.follow').props.onClick()
+    assert.match(textOf(view.walk()), /跳过入口/)
+    assert.ok(byAttr(view.walk(), 'data-ink-pin', 'check'))
+    assert.ok(buttonByText(toTab(view, 'board.inspect'), 'tab.graph'))
+    assert.ok(byAttr(toTab(view, 'board.title'), 'data-ink-board', '1'))
+  }))
+
+// ── Ink 工作台：Operator 委派工作与动作抽屉（只读投影模拟）──────────────
+
+const T1 = Date.UTC(2026, 11, 18, 10, 0, 0)
+const inkEvent = (seq, at, kind, ref, text, jobId = '') => ({ seq, at, kind, ref, text, jobId })
+const inkWork = (id, overrides = {}) => ({
+  id, label: `工作 ${id}`, goal: `目标 ${id}`, boundary: `边界 ${id}`,
+  status: 'running', attention: false, question: '', steer: '', reason: '', overdue: false,
+  ...overrides,
+})
+const inkTopic = (overrides = {}) => ({
+  id: 'B-1', label: '邀请页线索', summary: '为什么停在邀请页', premise: '',
+  origin: 'ink-compile', revision: 1, question: '不打算立刻邀请的人能跳过吗？',
+  impact: '', stopWhen: '', observation: { inspectionAuthorized: false },
+  refs: ['U-1'], judgment: null, link: null,
+  closed: false, work: [], workTotal: 0, events: [], eventTotal: 0,
+  ...overrides,
+})
+const inkBoard = (topics, extra = {}) => ({
+  topics, sources: { 'U-1': { role: 'user', text: '先自己用一用，等上手了再邀请同事' } },
+  total: topics.length, events: [], eventTotal: 0, ...extra,
+})
+const historyRemote = (respond) => {
+  const lines = []
+  return {
+    lines,
+    commands: {
+      async execute(sessionId, line) {
+        lines.push(String(line))
+        const result = respond(String(line), sessionId)
+        if (result instanceof Error) throw result
+        return { ok: true, value: { commandId: 'cmd-test', result: { kind: 'success', text: JSON.stringify(result) } } }
+      },
+    },
+  }
+}
+
+test('Ink 工作台：无工作时保留原便签，本会话动作可开可关且不自动调命令', async () => {
+  const sessionEvents = [
+    inkEvent(1, T1, 'clue', 'B-1', '线索记录一'),
+    inkEvent(2, T1 + 1000, 'judgment', 'B-1', '判断记录二'),
+  ]
+  const board = inkBoard([inkTopic()], { events: sessionEvents, eventTotal: sessionEvents.length })
+  const remote = historyRemote(() => ({ rows: [], nextCursor: null }))
+  const load = loadViews({ snapshot: { board }, remote, diagnostics: false })
+  const nodes = load.walk()
+  assert.ok(byAttr(nodes, 'data-ink-pin', 'focus'))
+  assert.ok(byAttr(nodes, 'data-ink-pin', 'check'))
+  assert.equal(nodes.some(n => String(n.props?.['data-ink-pin'] ?? '').startsWith('job-')), false)
+  assert.ok(byAttr(nodes, 'data-ink-all', '1'))
+  assert.equal(remote.lines.length, 0, '打开画板不应自动调历史命令')
+  byAttr(nodes, 'data-ink-session', '1').props.onClick()
+  const opened = load.walk()
+  assert.ok(byAttr(opened, 'data-ink-history', '1'))
+  const text = textOf(opened)
+  assert.match(text, /线索记录一/u)
+  assert.match(text, /判断记录二/u)
+  assert.ok(opened.some(n => n.props?.['aria-label'] === 'history.close'))
+  assert.equal(remote.lines.length, 0, '首屏历史来自投影，点击前不发命令')
+  // 点遮罩关闭
+  const overlay = byAttr(opened, 'data-ink-history-overlay', '1')
+  overlay.props.onClick({ target: overlay, currentTarget: overlay })
+  assert.equal(byAttr(load.walk(), 'data-ink-history', '1'), undefined)
+  // 重新打开，点关闭按钮
+  byAttr(load.walk(), 'data-ink-session', '1').props.onClick()
+  const reopen = load.walk()
+  reopen.find(n => n.props?.['aria-label'] === 'history.close').props.onClick()
+  assert.equal(byAttr(load.walk(), 'data-ink-history', '1'), undefined)
+})
+
+test('Ink 工作台：委派便签显示两个并可从更多展开，点击不同 job 只展示自己的动作', () => {
+  const topicEvents = [
+    inkEvent(1, T1, 'dispatch', 'J-1', 'J-1 的委派记录', 'J-1'),
+    inkEvent(2, T1 + 1000, 'report', 'J-1', 'J-1 的短引文答复', 'J-1'),
+    inkEvent(3, T1 + 2000, 'dispatch', 'J-2', 'J-2 的委派记录', 'J-2'),
+    inkEvent(4, T1 + 3000, 'stopRequest', 'J-2', 'J-2 的停止待回执', 'J-2'),
+    inkEvent(5, T1 + 4000, 'answered', '', 'Ink 的线索答复', ''),
+    inkEvent(6, T1 + 5000, 'started', 'J-3', 'J-3 的启动记录', 'J-3'),
+  ]
+  const topic = inkTopic({
+    question: '要不要默认单人试用？',
+    judgment: { prior: '旧判断', evidence: '结果依据', change: '新建议', unknown: '仍未知', verdict: 'refuted', refs: ['U-1'] },
+    link: { reason: '可能的关联', refs: ['U-1'], target: 'B-1' },
+    workTotal: 3,
+    events: topicEvents,
+    eventTotal: topicEvents.length,
+    work: [
+      inkWork('J-1', { status: 'done', label: '核对访谈', goal: '摘出访谈原话' }),
+      inkWork('J-2', {
+        status: 'stopping', attention: true, overdue: true, label: '核查入口', goal: '确认邀请页入口条件',
+        boundary: '只读代码，不修改文件', question: '跳过入口是否可见？',
+        steer: '先只看访谈', reason: '用户要求停止看代码',
+      }),
+      inkWork('J-3', { status: 'running', label: '整理材料', goal: '整理录屏片段' }),
+    ],
+  })
+  const board = inkBoard([topic])
+  const load = loadViews({ snapshot: { board }, diagnostics: false })
+  let nodes = load.walk()
+  assert.ok(byAttr(nodes, 'data-ink-pin', 'job-J-1'))
+  assert.ok(byAttr(nodes, 'data-ink-pin', 'job-J-2'))
+  assert.equal(byAttr(nodes, 'data-ink-pin', 'job-J-3'), undefined, '第三个工作先收在更多入口里')
+  // 两张委派 + 原七张：三列三行排满，不把工作甩到第四排
+  const posOf = key => {
+    const pin = byAttr(nodes, 'data-ink-pin', key)
+    return { x: pin.props.style.left, y: pin.props.style.top, h: pin.props.style.height }
+  }
+  for (const key of ['source', 'prior', 'link']) assert.equal(posOf(key).x, 0, `${key} 应在左列`)
+  for (const key of ['focus', 'job-J-1', 'job-J-2']) assert.equal(posOf(key).x, 325, `${key} 应在中列`)
+  for (const key of ['evidence', 'change', 'unknown']) assert.equal(posOf(key).x, 650, `${key} 应在右列`)
+  const bottoms = ['source', 'prior', 'link', 'focus', 'job-J-1', 'job-J-2', 'evidence', 'change', 'unknown']
+    .map(key => posOf(key).y + posOf(key).h)
+  assert.ok(Math.max(...bottoms) <= 540, `三行内排完，当前底部 ${Math.max(...bottoms)}`)
+  const j2 = byAttr(nodes, 'data-ink-pin', 'job-J-2')
+  assert.match(String(j2.props.style.border), /warn/u, '停止待回执用琥珀色风险样式')
+  assert.match(String(j2.props.style.background), /light-dark/u, '深色模式也有对应风险底色')
+  const boardText = textOf(nodes)
+  for (const token of ['确认邀请页入口条件', 'board.stopping', 'board.questionPending', 'board.steerSent', 'board.stopReason', 'board.overdue', 'board.done']) {
+    assert.ok(boardText.includes(token), `便签缺 ${token}`)
+  }
+  byAttr(nodes, 'data-ink-more-work', '1').props.onClick()
+  nodes = load.walk()
+  assert.ok(byAttr(nodes, 'data-ink-pin', 'job-J-3'), '更多入口可展开剩余工作')
+  // 点 J-2：目标、边界、仅 J-2 的动作
+  byAttr(nodes, 'data-ink-pin', 'job-J-2').props.onClick()
+  let opened = load.walk()
+  assert.ok(byAttr(opened, 'data-ink-history', '1'))
+  let text = textOf(opened)
+  assert.match(text, /J-2 · 核查入口/u, '任务抽屉标题明确是哪项委派')
+  assert.match(text, /确认邀请页入口条件/u)
+  assert.match(text, /只读代码，不修改文件/u)
+  assert.match(text, /J-2 的委派记录/u)
+  assert.match(text, /J-2 的停止待回执/u)
+  assert.ok(!text.includes('J-1 的短引文答复'), 'J-2 抽屉不能展示 J-1 的动作')
+  assert.ok(!text.includes('Ink 的线索答复'), 'J-2 抽屉不能展示无线索动作')
+  assert.ok(!text.includes('J-3 的启动记录'))
+  // 点 J-1：换成 J-1 的动作
+  byAttr(opened, 'data-ink-pin', 'job-J-1').props.onClick()
+  opened = load.walk()
+  text = textOf(opened)
+  assert.match(text, /摘出访谈原话/u)
+  assert.match(text, /J-1 的短引文答复/u)
+  assert.ok(!text.includes('J-2 的停止待回执'), 'J-1 抽屉不能展示 J-2 的动作')
+  // 顶栏“本线索动作”显示本线索全部动作
+  byAttr(opened, 'data-ink-all', '1').props.onClick()
+  opened = load.walk()
+  text = textOf(opened)
+  for (const token of ['J-1 的委派记录', 'J-2 的委派记录', 'Ink 的线索答复', 'J-3 的启动记录']) {
+    assert.ok(text.includes(token), `本线索动作缺 ${token}`)
+  }
+})
+
+test('Ink 工作台：job 详情按所属 topic 翻更早页并过滤其他任务，出错如实显示', async () => {
+  const baseEvents = [
+    inkEvent(30, T1 + 30000, 'report', 'J-2', '近期 J-2 动作', 'J-2'),
+    inkEvent(31, T1 + 31000, 'report', 'J-1', '近期 J-1 动作', 'J-1'),
+  ]
+  const topic = inkTopic({
+    events: baseEvents,
+    eventTotal: 32,
+    work: [inkWork('J-1'), inkWork('J-2', { status: 'stalled' })],
+    workTotal: 2,
+  })
+  const board = inkBoard([topic])
+  const pages = [
+    { rows: [inkEvent(20, T1 + 20000, 'started', 'J-2', '更早 J-2 动作', 'J-2'), inkEvent(21, T1 + 21000, 'started', 'J-1', '更早 J-1 动作', 'J-1')], nextCursor: 19 },
+    { rows: [inkEvent(10, T1 + 10000, 'dispatch', 'J-2', '最早 J-2 委派', 'J-2')], nextCursor: null },
+  ]
+  const remote = historyRemote(() => pages.shift())
+  const load = loadViews({ snapshot: { board }, remote, diagnostics: false })
+  let nodes = load.walk()
+  byAttr(nodes, 'data-ink-pin', 'job-J-2').props.onClick()
+  nodes = load.walk()
+  assert.ok(byAttr(nodes, 'data-ink-load-more', '1'))
+  assert.equal(remote.lines.length, 0, '未点翻页前不能自动拉历史')
+  byAttr(nodes, 'data-ink-load-more', '1').props.onClick()
+  await flush()
+  nodes = load.walk()
+  assert.equal(remote.lines[0], '/miopiik history B-1 30', 'job 详情用所属 topic.id 作 scope，before 是最早显示事件 seq')
+  let text = textOf(nodes)
+  assert.match(text, /更早 J-2 动作/u)
+  assert.ok(!text.includes('更早 J-1 动作'), '翻页后仍按 jobId 过滤其他任务')
+  let seqs = nodes.filter(n => n.props?.['data-ink-event'] !== undefined).map(n => n.props['data-ink-event'])
+  assert.deepEqual(seqs, ['20', '30'], '翻页结果按时间升序拼在前面')
+  assert.ok(byAttr(nodes, 'data-ink-load-more', '1'), '还有更早页')
+  byAttr(nodes, 'data-ink-load-more', '1').props.onClick()
+  await flush()
+  nodes = load.walk()
+  assert.equal(remote.lines[1], '/miopiik history B-1 19')
+  text = textOf(nodes)
+  assert.match(text, /最早 J-2 委派/u)
+  assert.equal(byAttr(nodes, 'data-ink-load-more', '1'), undefined, '翻完后撤下入口')
+  // 失败路径：错误如实显示，已有行不被伪造替换
+  const failing = historyRemote(() => new Error('offline-now'))
+  const topic2 = inkTopic({ events: [inkEvent(40, T1 + 40000, 'report', 'J-2', '保留的近期动作', 'J-2')], eventTotal: 41, work: [inkWork('J-2')], workTotal: 1 })
+  const load2 = loadViews({ snapshot: { board: inkBoard([topic2]) }, remote: failing, diagnostics: false })
+  let nodes2 = load2.walk()
+  byAttr(nodes2, 'data-ink-pin', 'job-J-2').props.onClick()
+  nodes2 = load2.walk()
+  byAttr(nodes2, 'data-ink-load-more', '1').props.onClick()
+  await flush()
+  nodes2 = load2.walk()
+  const errText = textOf(nodes2)
+  assert.match(errText, /history\.loadError/u)
+  assert.match(errText, /offline-now/u)
+  assert.match(errText, /保留的近期动作/u)
+  assert.ok(byAttr(nodes2, 'data-ink-load-more', '1'), '失败后仍可重试')
+})
+
+test('Ink 工作台：只有一个 job 无线索不冒称问题，closed 线索不冒充在查', () => {
+  const solo = inkTopic({
+    id: 'J-9', label: '', summary: '', question: undefined, refs: [],
+    work: [inkWork('J-9', { label: '核对', goal: '核对访谈原话', boundary: '只读', status: 'running' })],
+    workTotal: 1,
+    events: [inkEvent(1, T1, 'dispatch', 'J-9', '独立作业已委派', 'J-9')],
+    eventTotal: 1,
+  })
+  const closed = inkTopic({
+    id: 'B-2', label: '已收尾线索', question: '还需要继续查吗？', closed: true,
+    refs: [], work: [], workTotal: 0, events: [], eventTotal: 0,
+  })
+  const load = loadViews({ snapshot: { board: inkBoard([solo, closed]) }, diagnostics: false })
+  let nodes = load.walk()
+  assert.ok(byAttr(nodes, 'data-ink-pin', 'job-J-9'))
+  assert.ok(byAttr(nodes, 'data-ink-pin', 'focus'))
+  const soloText = textOf(nodes)
+  assert.ok(soloText.includes('board.work'))
+  assert.ok(!soloText.includes('board.ink'), '无问题 job 不冒称 Ink 提出的问题')
+  assert.ok(!soloText.includes('board.mind'), '无问题 job 不冒称 Mind 提出的问题')
+  assert.ok(!soloText.includes('board.question'), '无问题 job 不冒称问题便签')
+  // 切到已关闭线索：显示关闭，不显示进行中的核验便签
+  const select = nodes.find(n => n.type === 'select')
+  select.props.onChange({ target: { value: 'B-2' } })
+  nodes = load.walk()
+  assert.ok(byAttr(nodes, 'data-ink-pin', 'closed'))
+  assert.equal(byAttr(nodes, 'data-ink-pin', 'check'), undefined)
+  assert.match(textOf(nodes), /board\.closed/u)
+  // 独立作业详情用 job id 作 scope
+  select.props.onChange({ target: { value: 'J-9' } })
+  nodes = load.walk()
+  byAttr(nodes, 'data-ink-pin', 'job-J-9').props.onClick()
+  const opened = load.walk()
+  const text = textOf(opened)
+  assert.match(text, /核对访谈原话/u)
+  assert.match(text, /独立作业已委派/u)
+})
+
+test('Ink 工作台：历史文案中英齐备且动态词典走模板字符串', () => {
+  const source = readFileSync(clientPath, 'utf8')
+  const zhStart = source.indexOf('const zh = {')
+  const enStart = source.indexOf('const en = {')
+  const enEnd = source.indexOf('return {', enStart)
+  const zhBlock = source.slice(zhStart, enStart)
+  const enBlock = source.slice(enStart, enEnd)
+  const keys = [
+    'history.title', 'history.sessionTitle', 'history.close', 'history.empty', 'history.partial',
+    'history.all', 'history.session', 'history.topicSwitch', 'history.sessionSwitch',
+    'history.loadMore', 'history.loading', 'history.loadError', 'history.goal', 'history.boundary',
+    'history.none', 'history.questionPending', 'history.steerSent', 'history.stopReason', 'history.overdue',
+    'history.clue', 'history.inquiry', 'history.link', 'history.judgment', 'history.ack', 'history.dispatch',
+    'history.started', 'history.stalled', 'history.timeout', 'history.stopRequest', 'history.canceled',
+    'history.done', 'history.failed', 'history.late', 'history.steer', 'history.asked', 'history.answered',
+    'history.delivered', 'history.undelivered', 'history.report', 'history.merged', 'history.abandoned',
+    'history.action', 'history.verdict', 'history.archived', 'history.unknown',
+    'board.closed', 'board.work', 'board.starting', 'board.running', 'board.stalled', 'board.timeout',
+    'board.stopping', 'board.canceled', 'board.done', 'board.failed', 'board.late', 'board.unknown',
+    'board.overdue', 'board.questionPending', 'board.steerSent', 'board.stopReason', 'board.moreWork', 'board.moreWorkHistory',
+  ]
+  for (const key of keys) {
+    assert.ok(zhBlock.includes(`'${key}':`), `zh 缺 ${key}`)
+    assert.ok(enBlock.includes(`'${key}':`), `en 缺 ${key}`)
+  }
+  assert.ok(zhBlock.includes("'history.close': '关闭记录'"), '关闭按钮的无障碍名称应为关闭记录')
+  assert.ok(zhBlock.includes("'board.done': '已完成'"), '完成态不承诺采纳改为已完成')
+  assert.ok(zhBlock.includes("'board.stopping': '已请求停止，待确认'"), '停止待回执文案')
+  assert.ok(zhBlock.includes("'board.work': 'Operator'"), '委派工作显示为 Operator')
+  assert.ok(!zhBlock.includes('只读投影，来自本会话已有记录'), '去掉只读投影说明')
+  assert.ok(source.includes("'var(--dsw-alias-state-warn-primary, light-dark(#8d5617,#edbc79))'"), '风险色有深浅色兜底')
+  assert.ok(source.includes('t(`history.${safe}`)'), '历史 kind 文案用模板字符串')
+  assert.ok(source.includes("'data-ink-history'"), '抽屉标记')
+  assert.ok(source.includes("'data-ink-all'"), '本线索动作入口')
+  assert.ok(source.includes("'data-ink-session'"), '本会话动作入口')
 })

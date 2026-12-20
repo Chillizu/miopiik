@@ -1,13 +1,4 @@
-/**
- * 对话编译 —— 中间层读自己的连续上下文，产出「候选结论 / 候选开环」。
- *
- * 这是 SPEC §3.1 的对话侧：Ink 不只在 Operator 交回产物时编译，
- * 也在每回合结束时读自己那份 append 上来的上下文，把这一轮的判断落成候选。
- *
- * 出口是收件箱的一条 preview：Mind 决定记不记，Ink 不直接落账。
- * 硬约束：**没有出处不产**——每条候选必须引用一条可指认的 U-n，否则丢弃；
- * 解析不出来或没有东西可产时返回 null，不投降级预览（对话候选不值得打扰）。
- */
+/** Ink 从原话提取待核对的决定、开环与调查建议。宿主复核依据并决定是否写入。 */
 import { resolveModel } from './compile.js'
 import { normalizeInquiry, normalizeJudgment } from './inquiry.js'
 
@@ -20,7 +11,7 @@ export const LOOP_TYPES = Object.freeze([
   'forming-intent',
 ])
 
-const CONVERSATION_SYSTEM = `You are Ink, MiOpIIk's quiet middle layer. You see the recent dialogue between Mind (the conversational agent) and the user; you never speak to the user. Most stretches contain nothing worth recording: empty arrays are the normal and preferred result. Distill only durable facts or genuinely open items for Mind, in the conversation's language, as terse ledger entries.
+const CONVERSATION_SYSTEM = `You are Ink, the shared secretary for the user and Mind. Preserve their intent as discussion turns into work. Track changes of direction, look for evidence that would change advice and coordinate bounded verification. You see the recent dialogue between Mind (the conversational agent) and the user; you never speak to the user. Most stretches contain nothing worth recording: empty arrays are the normal and preferred result. Distill only durable facts or genuinely open items for Mind, in the conversation's language, as terse ledger entries.
 
 Output STRICT JSON only, no prose, no markdown fences. Include all keys (use [] / null / "" when empty):
 {"claims":[{"claim":"<=60 chars","refs":["U-n"],"conf":"high"|"mid"|"low" (optional),"supersedes":"F-n or empty","status":"decided"|"evidence"|"constraint","reason":"optional, one line"}],
@@ -29,26 +20,29 @@ Output STRICT JSON only, no prose, no markdown fences. Include all keys (use [] 
 "question":"one question Mind may ask the user, or empty",
 "workBranch":null OR {"label":"short name","summary":"what this branch resolves","premise":"why it exists","quotes":["verbatim U-n sentences"],"refs":["U-n"]},
 "trial":null OR {"branch":"B-n","verdict":"defer"|"try","reason":"one line","refs":["U-n"],"contract":{"goal":"...","deliverables":"...","acceptance":"...","acceptanceSample":"...","boundary":"...","budget":"..."}},
-"inspection":null OR {"branch":"B-n","reason":"one line","refs":["U-n"],"materials":["one relative path already named in the dialogue"],"contract":{"goal":"...","deliverables":"...","acceptance":"...","acceptanceSample":"...","boundary":"read-only boundary","budget":"..."}},
 "inquiry":null OR {"branch":"B-n or new when creating workBranch in this same output","question":"what is unknown","decisionImpact":"how current advice could change","refs":["U-n"],"materials":["optional paths explicitly named in the dialogue; omit to allow bounded read-only workspace search"],"scope":"...","stopWhen":"..."},
+"connection":null OR {"from":"B-n","target":"B-n","reason":"how the two open inquiries inform each other","refs":["U-n"]},
 "judgment":null OR {"branch":"B-n","prior":"previous advice","evidence":"what was observed","change":"how advice changes","unknown":"what remains unknown","verdict":"supported"|"refuted"|"inconclusive","refs":["U-n"]}}
 
 Rules:
 - Cite before recording: every claim and loop must reference an existing U-n whose text supports it. Never invent facts, decisions, intent or evidence. Uncited items are dropped.
-- claims: at most 2, usually 0. Only a durable decision, constraint or evidence that changes future judgment — not progress, completed actions, implementation mechanics, suggestions/pending guesses or your own proposals. One short sentence each. Omit suggestions/pending entirely; they are not saved.
+- claims: at most 2, usually 0. Only a durable decision, constraint or evidence that changes future judgment — not progress, completed actions, implementation mechanics, suggestions/pending guesses or your own proposals. Preserve exact action words, qualifiers and object subtypes. Omit one-turn reply formatting. One short sentence each. Omit suggestions/pending entirely; they are not saved.
+- When an utterance mixes a firm rule with a question or a tired handoff, copy the complete standalone rule sentence VERBATIM as claim, including limits and negation. Never paraphrase this sentence. Omit the question or handoff. If the rule revises an active fact, set supersedes to its F-id. Prioritize the user's lasting rules. Do not turn the assistant's own choice, tired handoff or "你自己决定" into a fact or authorization, even as evidence.
+- Source honesty: a status "decided" or "constraint" claim must cite the user's own U-n (role user). Assistant messages, your own proposals, paraphrases or older quotes are only "evidence" at most and never a user decision; do not mark them decided/constraint. Setting "supersedes" is only for an explicit newer user correction: cite that newer user U-n and leave "supersedes" empty for assistant evidence, stale/old quotes, or proposals.
 - loops: the automatic compiler may emit at most 1, and only "awaiting-user" when the latest reply ended with a direct question to the user that is still unanswered. Cite that assistant U-n. Never emit forming-intent, promise, pending-option, unanswered-question or pending-dispatch here; assistant proposals, style notes and hypotheticals are not loops. Other loops require the explicit loop tool. When unsure: [].
 - closedLoops: ids of existing Active loops clearly answered in this stretch.
 - question: at most 1, only if the answer belongs to the user (preference, felt experience, accepting an irreversible result); make it concrete and state the tradeoff. Never ask the user to choose technical methods, reversible in-scope choices or discoverable facts.
 - workBranch: at most 1, only for a concrete, independently actionable question with a clear source, a one-line goal and verbatim quotes; never duplicate an active branch. Ordinary chat, vague ideas or an already covered branch -> null. Opening a branch authorizes nothing.
-- PRESERVE MODALITY: never promote "maybe / I lean / 还没想好" into a decision. Keep scope limits verbatim; a limitation belongs in a status "constraint" claim and must quote the source. Do not emit claims whose status is not explicitly decided/evidence.
-- inquiry: at most 1, when a concrete unknown could change current advice or unblock a decision and bounded read-only evidence inside the project can resolve it. Attach to an active branch, or "new" only with workBranch. Materials optional; omitting them allows read-only workspace search with read/glob/grep. Never write, run commands, use network/browsers/devices or build. Pure opinions, repeated answered questions or user-only questions -> null.
-- inspection: at most 1, only for a concrete bounded question answerable by reading one existing material already named in the dialogue. Read-only and limited to exactly that material; unclear scope or opinion requests -> null.
+- PRESERVE MODALITY: never promote "maybe / I lean / 还没想好" into a decision. Keep scope limits verbatim; a limitation belongs in a status "constraint" claim and must quote the source. Use only decided, evidence or constraint. A tired handoff or a request to continue never broadens permission or confirms a proposal.
+- If a user names and permits a background read of a specific file that can overturn a pending choice, proactively pair workBranch with inquiry in this output, even when Mind only discussed something else. Use branch "new", cite the user's U-n and copy the exact file name. A workBranch alone never starts a check. Do not infer permission from a casual mention or repeat a check already underway.
+- inquiry: at most 1, when a concrete unknown could change current advice or unblock a decision and bounded read-only evidence inside the project can resolve it. Attach to an active branch, or "new" only with workBranch. Use only user-named materials when specified. Omit materials only for permitted workspace-wide read-only research. If the user restricts scope or asks to pause, respect that restriction. Never write, run commands, use network/browsers/devices or build. Pure opinions, repeated answered questions or user-only questions -> null.
 - trial: at most 1, only when an active intent exists. "try" only with explicit user agreement, citing their U-n; otherwise "defer". Never invent authorization; fill missing contract fields conservatively.
-- judgment: only when an open inquiry has new evidence in this conversation or a returned result. State prior advice, observed evidence, how advice changes, what remains unknown and verdict; cite supporting U-n. This is not a task log: no evidence -> null; weak/conflicting evidence -> "inconclusive".
+- Use your board to follow up on unresolved evidence. Only connect two existing inquiries when a cited observation explains a concrete link. One outgoing link per question; omit unchanged links. A connection is a hypothesis, never a fact, permission, or task. No need to fill the board.
+- judgment: never replace observed results with a reported opinion, a mere question or a retelling of the previous answer. Only when an open inquiry has new evidence in this conversation or a returned result. State prior advice, observed evidence, how advice changes, what remains unknown and verdict; cite supporting U-n. This is not a task log: no evidence -> null; weak/conflicting evidence -> "inconclusive".
 - Terse always: one short sentence per entry; no mini-essays, procedure preamble, headings or bullets; never restate the whole conversation.`
 
 /** 从模型输出里抽 JSON（容忍代码围栏与前后废话）。 */
-export function parseConversationOutput(text, utterances = [], activeLoops = [], intents = []) {
+function decodeConversation(text) {
   if (typeof text !== 'string' || text.trim() === '') return null
   const cleaned = text.replace(/```[a-zA-Z]*/gu, '```')
   const start = cleaned.indexOf('{')
@@ -60,6 +54,15 @@ export function parseConversationOutput(text, utterances = [], activeLoops = [],
   } catch {
     return null
   }
+  return data
+}
+
+export function parseConversationOutput(text, utterances = [], activeLoops = [], intents = []) {
+  return parseConversationData(decodeConversation(text), utterances, activeLoops, intents)
+}
+
+function parseConversationData(data, utterances, activeLoops, intents) {
+  if (!data) return null
   const known = new Set(
     (Array.isArray(utterances) ? utterances : [])
       .map((entry) => (typeof entry === 'string' ? entry : entry?.id))
@@ -203,9 +206,20 @@ export function parseConversationOutput(text, utterances = [], activeLoops = [],
   const inquiry = normalizeInquiry(data.inquiry, { cite, branchIds: knownBranchIds, allowNew: workBranch !== null })
   const judgment = normalizeJudgment(data.judgment, { cite, branchIds: knownBranchIds })
 
-  if (claims.length === 0 && loops.length === 0 && closedLoops.length === 0 && trial === null && inspection === null && workBranch === null && inquiry === null && judgment === null) return null
+  let connection
+  const link = data.connection
+  if (link && knownBranchIds.has(link.from) && knownBranchIds.has(link.target) && link.from !== link.target && typeof link.reason === 'string' && link.reason.trim()) {
+    const rev = id => intents.find(entry => entry?.branch === id && entry.inquiry)?.inquiry.revision
+    const revision = rev(link.from)
+    const targetRevision = rev(link.target)
+    const refs = cite(link.refs)
+    if (Number.isInteger(revision) && Number.isInteger(targetRevision) && refs.length) {
+      connection = { from: link.from, target: link.target, revision, targetRevision, refs, reason: link.reason.trim().replace(/\s+/gu, ' ').slice(0, 140) }
+    }
+  }
+  if (!connection && claims.length === 0 && loops.length === 0 && closedLoops.length === 0 && trial === null && inspection === null && workBranch === null && inquiry === null && judgment === null) return null
   const question = typeof data.question === 'string' && data.question.trim() !== '' ? data.question.trim() : ''
-  return { claims, loops, closedLoops, question, trial, inspection, workBranch, inquiry, judgment }
+  return { claims, loops, closedLoops, question, trial, inspection, workBranch, inquiry, judgment, ...(connection ? { connection } : {}) }
 }
 
 /** 把候选组装成一条 note 输入（交给 engine.deliverNote）。 */
@@ -251,7 +265,7 @@ export function buildCandidateNote(parsed) {
  * 调一次模型，读 Ink 自己的上下文，产出候选。
  * 失败、无模型、没有可引用的原话时返回 null —— 不编造、不投降级预览。
  */
-export async function compileConversation({ ctx, engine, config, warn, utterances, contextText, facts, loops, intents = [], branches = [], history = [], onSkip = null }) {
+export async function compileConversation({ ctx, engine, config, warn, utterances, contextText, facts, loops, intents = [], branches = [], history = [], deferred = [], onSkip = null }) {
   const llm = (() => {
     try {
       return ctx?.get?.('llm')
@@ -292,10 +306,14 @@ export async function compileConversation({ ctx, engine, config, warn, utterance
                 intents.length === 0
                   ? '（无）'
                   : intents.map((entry) => `- ${entry.branch}｜${entry.label}｜${entry.summary ?? ''}｜agreed=${entry.agreed === true ? 'true' : 'false'}`).join('\n'),
-                '## Active branches (you may choose a read-only inspection on one)',
+                '## Active branches (Ink board; you may choose a read-only inspection on one)',
                 branches.length === 0
                   ? '（无）'
-                  : branches.map((entry) => `- ${entry.branch}｜${entry.label}｜${entry.summary ?? ''}｜inspection=${entry.inspection === null || entry.inspection === undefined ? 'null' : 'present'}${entry.inquiry ? `｜inquiry=${entry.inquiry.status}:${entry.inquiry.question}（${entry.inquiry.decisionImpact}）` : ''}${entry.judgment ? `｜judgment=${entry.judgment.evidence}→${entry.judgment.change}` : ''}${entry.premise ? `｜premise=${entry.premise}` : ''}${Array.isArray(entry.quotes) && entry.quotes.length > 0 ? `｜quotes=${entry.quotes.join(' / ')}` : ''}`).join('\n'),
+                  : branches.map((entry) => `- ${entry.branch}｜${entry.label}｜${entry.summary ?? ''}｜inspection=${entry.inspection === null || entry.inspection === undefined ? 'null' : 'present'}${entry.inquiry ? `｜inquiry=${entry.inquiry.status}:${entry.inquiry.question}（${entry.inquiry.decisionImpact}）` : ''}${entry.judgment ? `｜judgment=${entry.judgment.evidence}→${entry.judgment.change}` : ''}${entry.judgment?.unknown ? `｜unknown=${entry.judgment.unknown}` : ''}${entry.connection ? `｜possible link to ${entry.connection.target}: ${entry.connection.reason}` : ''}${entry.premise ? `｜premise=${entry.premise}` : ''}${Array.isArray(entry.quotes) && entry.quotes.length > 0 ? `｜quotes=${entry.quotes.join(' / ')}` : ''}`).join('\n'),
+                ...(deferred.length ? [
+                  'Earlier review overtaken by new messages. Re-evaluate these user turns against ALL newer instructions. A side topic alone need not cancel an authorized check. Never revive stopped work, repeat an existing check or expand scope. When still relevant, return BOTH workBranch and inquiry (branch=new) for the pending read-only check. Cite only its original user turn and copy its file name. Do not cite an unrelated aside as authorization.',
+                  deferred.map(entry => entry.id + '｜' + entry.text).join('\n'),
+                ] : []),
                 ...(reminder === null ? [] : ['', reminder]),
               ].join('\n\n'),
             },
@@ -327,16 +345,20 @@ export async function compileConversation({ ctx, engine, config, warn, utterance
     onSkip?.(reason)
     return null
   }
-  let parsed = parseConversationOutput(output, [...utterances, ...history], loops, [...intents, ...branches])
-  if (parsed === null) {
+  // 合法的空结果和被来源校验过滤掉的提议都是正常沉默。只重试语法损坏的输出。
+  let data = decodeConversation(output)
+  if (!data) {
     try {
       output = await ask('上一次的输出不是可直接解析的 JSON。只输出那一个 JSON 对象，不要任何其他文字。')
-      parsed = parseConversationOutput(output, [...utterances, ...history], loops, [...intents, ...branches])
     } catch (error) {
       onSkip?.(`retry:${String(error?.message ?? error).slice(0, 60)}`)
       return null
     }
+    data = decodeConversation(output)
+    if (!data) {
+      onSkip?.('parse:invalid-json')
+      return null
+    }
   }
-  if (parsed === null) onSkip?.(`parse:${String(output).slice(0, 120)}`)
-  return parsed
+  return parseConversationData(data, [...utterances, ...history], loops, [...intents, ...branches])
 }

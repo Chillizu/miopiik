@@ -2,7 +2,7 @@
  * miopiik-dsh — Client 半边（Web）。
  *
  * SPEC §6：不做导航栏，次级视图从对话里长出来。
- *  - conversation.view —— 唯一的 MiOpIIk 功能页（页签：鱼骨 / 未结事项 / 已定结论 / 运行中 / 草稿 / 交接记录 / 审计）
+ *  - conversation.view —— Ink 工作台，原鱼骨、流水与所见保留为诊断入口
  *  - 抽屉（固定覆盖层，从存在感点开）—— 悬着的事 / 我们一起定的 / 后台在跑
  *
  * 数据：Host 的 session projection `miopiikBackstage`（已计算好，客户端不折事件）。
@@ -60,7 +60,7 @@ window.__ModuleLoader__.load({
       muted: 'var(--dsw-alias-label-secondary)',
       idle: 'var(--dsw-alias-state-idle-primary)',
       success: 'var(--dsw-alias-state-success-primary)',
-      warn: 'var(--dsw-alias-state-warn-primary)',
+      warn: 'var(--dsw-alias-state-warn-primary, light-dark(#8d5617,#edbc79))',
       error: 'var(--dsw-alias-state-error-primary)',
       // DSH 的品牌蓝是 static token；alias brand-primary 在本主题里是文字色。
       brand: 'var(--dsw-static-deepseek-500, #4176e6)',
@@ -1698,7 +1698,7 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * MiOpIIk 功能页：唯一入口。上面是页签（鱼骨为主视图），下面是各面板。
+     * MiOpIIk 功能页：唯一入口。默认展示 Ink 工作台，诊断入口保留旧面板。
      * 原来顶栏胶囊 + 抽屉的入口已合并到这里，避免同一件事有两个入口。
      */
     /**
@@ -1771,10 +1771,609 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // ── Ink 工作台：委派工作与动作记录（只读投影，客户端不折账、不写账）──
+    const WORK_STATUSES = ['starting', 'running', 'stalled', 'timeout', 'stopping', 'canceled', 'done', 'failed', 'late', 'unknown']
+    const HISTORY_KINDS = [
+      'clue', 'inquiry', 'link', 'judgment', 'ack', 'dispatch', 'started', 'stalled', 'timeout',
+      'stopRequest', 'canceled', 'done', 'failed', 'late', 'steer', 'asked', 'answered',
+      'delivered', 'undelivered', 'report', 'merged', 'abandoned', 'action', 'overdue', 'verdict', 'archived',
+    ]
+    const textField = value => (typeof value === 'string' ? value : '')
+
+    function workRecord(raw) {
+      if (raw === null || typeof raw !== 'object') return null
+      return {
+        id: textField(raw.id),
+        label: textField(raw.label),
+        goal: textField(raw.goal),
+        boundary: textField(raw.boundary),
+        status: WORK_STATUSES.includes(raw.status) ? raw.status : 'unknown',
+        attention: raw.attention === true,
+        question: textField(raw.question),
+        steer: textField(raw.steer),
+        reason: textField(raw.reason),
+        overdue: raw.overdue === true,
+      }
+    }
+
+    function cleanWorks(topic) {
+      const out = []
+      for (const entry of Array.isArray(topic?.work) ? topic.work : []) {
+        const work = workRecord(entry)
+        if (work !== null) out.push(work)
+      }
+      return out
+    }
+
+    function eventRecord(raw) {
+      if (raw === null || typeof raw !== 'object') return null
+      const at = Number(raw.at)
+      const seq = Number(raw.seq)
+      const kind = typeof raw.kind === 'string' && raw.kind !== '' ? raw.kind : 'unknown'
+      return {
+        seq: Number.isFinite(seq) && seq > 0 ? seq : 0,
+        at: Number.isFinite(at) ? at : 0,
+        kind,
+        ref: textField(raw.ref),
+        text: textField(raw.text),
+        jobId: textField(raw.jobId),
+      }
+    }
+
+    function cleanEvents(list) {
+      const out = []
+      for (const entry of Array.isArray(list) ? list : []) {
+        const event = eventRecord(entry)
+        if (event !== null) out.push(event)
+      }
+      return out
+    }
+
+    function eventKey(event) {
+      return event.seq > 0
+        ? `seq:${event.seq}`
+        : `row:${event.at}|${event.kind}|${event.ref}|${event.jobId}|${event.text}`
+    }
+
+    function mergeEvents(older, newer) {
+      const seen = new Map()
+      for (const event of [...older, ...newer]) {
+        const key = eventKey(event)
+        if (!seen.has(key)) seen.set(key, event)
+      }
+      return [...seen.values()].sort((a, b) => (a.at - b.at) || (a.seq - b.seq))
+    }
+
+    function historyKindText(kind) {
+      const safe = HISTORY_KINDS.includes(kind) ? kind : 'unknown'
+      return t(`history.${safe}`)
+    }
+
+    function workStatusText(status) {
+      const safe = WORK_STATUSES.includes(status) ? status : 'unknown'
+      return t(`board.${safe}`)
+    }
+
+    function workIsRisky(work) {
+      return work.attention === true || work.overdue === true ||
+        ['stopping', 'timeout', 'stalled', 'failed', 'late'].includes(work.status)
+    }
+
+    function historyBeforeOf(cursor) {
+      if (cursor === null || cursor === undefined) return null
+      if (typeof cursor === 'object') {
+        const value = Number(cursor.before ?? cursor.beforeSeq)
+        return Number.isFinite(value) && value > 0 ? value : null
+      }
+      const value = Number(cursor)
+      return Number.isFinite(value) && value > 0 ? value : null
+    }
+
+    function historyLine(scope, before) {
+      const cleanScope = String(scope || 'session').trim().split(/\s+/)[0] || 'session'
+      const cursor = historyBeforeOf(before)
+      return `/miopiik history ${cleanScope}${cursor === null ? '' : ` ${cursor}`}`
+    }
+
+    function historyTimeText(at) {
+      const n = Number(at)
+      if (!Number.isFinite(n) || n < 1e11 || n > 4102444800000) return ''
+      const d = new Date(n)
+      if (Number.isNaN(d.getTime())) return ''
+      try { return d.toLocaleString() } catch (_) { return '' }
+    }
+
+    function InkHistory({ board, topic, mode, jobId, token, sessionId, onClose, onSwitch }) {
+      const panelRef = React.useRef(null)
+      const closeRef = React.useRef(onClose)
+      closeRef.current = onClose
+      const inFlight = React.useRef(false)
+      const scope = mode === 'session' ? 'session' : (topic?.id || jobId || 'session')
+      const jid = mode === 'job' ? String(jobId ?? '') : ''
+      const key = `${mode}|${scope}|${jid}|${token ?? ''}`
+      const [page, setPage] = React.useState({ key: '', rows: [], cursor: undefined, fetched: false, error: null, busy: false })
+
+      React.useEffect(() => {
+        if (typeof document === 'undefined') return undefined
+        const doc = document
+        const previous = doc.activeElement
+        const panel = panelRef.current
+        if (panel && typeof panel.focus === 'function') { try { panel.focus() } catch (_) {} }
+        const onKey = (event) => {
+          if (event && event.key === 'Escape') {
+            if (typeof event.preventDefault === 'function') event.preventDefault()
+            if (typeof closeRef.current === 'function') closeRef.current()
+          }
+        }
+        if (typeof doc.addEventListener === 'function') doc.addEventListener('keydown', onKey)
+        return () => {
+          if (typeof doc.removeEventListener === 'function') doc.removeEventListener('keydown', onKey)
+          if (previous && typeof previous.focus === 'function') { try { previous.focus() } catch (_) {} }
+        }
+      }, [])
+
+      const baseRows = cleanEvents(mode === 'session' ? board?.events : topic?.events)
+      const rawTotal = Number(mode === 'session' ? board?.eventTotal : topic?.eventTotal)
+      const total = Number.isFinite(rawTotal) && rawTotal >= 0 ? rawTotal : baseRows.length
+      const cur = page.key === key ? page : { key, rows: [], cursor: undefined, fetched: false, error: null, busy: false }
+      const merged = mergeEvents(cur.rows, baseRows)
+      const rows = mode === 'job' ? merged.filter((event) => event.jobId === jid) : merged
+      const hasMore = cur.cursor !== undefined ? cur.cursor !== null : total > baseRows.length
+      const job = mode === 'job' ? (cleanWorks(topic).find((work) => work.id === jid) ?? null) : null
+      const title = mode === 'session'
+        ? t('history.sessionTitle')
+        : mode === 'job'
+          ? (jid ? `${jid}${job && job.label ? ' · ' + job.label : ''}` : t('history.title'))
+          : t('history.title')
+
+      const loadEarlier = async () => {
+        if (inFlight.current === true) return
+        let before = cur.cursor !== undefined ? cur.cursor : null
+        if (cur.cursor === undefined && before === null) {
+          const firstVisible = rows.find((event) => event.seq > 0)
+          const firstAny = merged.find((event) => event.seq > 0)
+          before = (firstVisible ?? firstAny)?.seq ?? null
+        }
+        const line = historyLine(scope, before)
+        inFlight.current = true
+        setPage((prev) => {
+          const base = prev.key === key ? prev : { key, rows: [], cursor: undefined, fetched: false, error: null, busy: false }
+          return { ...base, busy: true, error: null }
+        })
+        let outcome
+        try {
+          outcome = await fetchAuditPage(sessionId, line)
+        } catch (error) {
+          outcome = { error: String(error?.message ?? error).slice(0, 80) }
+        } finally {
+          inFlight.current = false
+        }
+        if (outcome?.error !== undefined) {
+          setPage((prev) => {
+            const base = prev.key === key ? prev : { key, rows: [], cursor: undefined, fetched: false, error: null, busy: false }
+            return { ...base, busy: false, error: String(outcome.error) }
+          })
+          return
+        }
+        const incoming = cleanEvents(outcome?.page?.rows)
+        const nextCursor = historyBeforeOf(outcome?.page?.nextCursor)
+        setPage((prev) => {
+          const base = prev.key === key ? prev : { key, rows: [], cursor: undefined, fetched: false, error: null, busy: false }
+          return { key, rows: mergeEvents(base.rows, incoming), cursor: nextCursor, fetched: true, error: null, busy: false }
+        })
+      }
+
+      const closeButton = h('button', {
+        type: 'button',
+        'aria-label': t('history.close'),
+        title: t('history.close'),
+        onClick: () => { if (typeof onClose === 'function') onClose() },
+        style: { background: 'transparent', color: C.text, border: '1px solid ' + C.border, borderRadius: 6, padding: '4px 9px', cursor: 'pointer', font: 'inherit', fontSize: 13 },
+      }, '×')
+
+      const jobCard = mode === 'job'
+        ? h('div', { 'data-ink-job-card': jid || '1', style: { border: '1px solid ' + (job && workIsRisky(job) ? C.warn : C.border), background: C.base, borderRadius: 8, padding: '10px 12px', marginBottom: 12, display: 'flex', flexDirection: 'column', gap: 5 } },
+            h('div', { style: { display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', gap: 8 } },
+              h('strong', { style: { color: C.text, fontSize: 14, overflowWrap: 'anywhere' } }, job ? `${job.id}${job.label ? ' · ' + job.label : ''}` : jid),
+              job ? h('span', { style: { color: workIsRisky(job) ? C.warn : C.muted, fontSize: 12, fontWeight: 600 } }, workStatusText(job.status)) : null,
+              job && job.overdue ? h('span', { style: { color: C.warn, fontSize: 12, fontWeight: 600 } }, t('history.overdue')) : null
+            ),
+            h('div', { style: { fontSize: 12, color: C.muted } }, t('history.goal')),
+            h('div', { style: { fontSize: 13, color: C.text, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, job && job.goal ? job.goal : t('history.none')),
+            h('div', { style: { fontSize: 12, color: C.muted } }, t('history.boundary')),
+            h('div', { style: { fontSize: 13, color: C.text, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, job && job.boundary ? job.boundary : t('history.none')),
+            job && job.review ? h('div', { style: { fontSize: 12, color: C.warn, overflowWrap: 'anywhere' } }, `${t('history.review')} ${job.review}`) : null,
+            job && job.question ? h('div', { style: { fontSize: 12, color: C.text, overflowWrap: 'anywhere' } }, `${t('history.questionPending')} ${job.question}`) : null,
+            job && job.steer ? h('div', { style: { fontSize: 12, color: C.text, overflowWrap: 'anywhere' } }, `${t('history.steerSent')} ${job.steer}`) : null,
+            job && job.reason ? h('div', { style: { fontSize: 12, color: C.text, overflowWrap: 'anywhere' } }, `${t('history.stopReason')} ${job.reason}`) : null
+          )
+        : null
+
+      const switchButton = typeof onSwitch === 'function'
+        ? h('button', {
+            type: 'button', 'data-ink-history-switch': mode === 'session' ? 'topic' : 'session', onClick: onSwitch,
+            style: { background: 'transparent', color: C.muted, border: '1px solid ' + C.border, borderRadius: 6, padding: '4px 9px', cursor: 'pointer', font: 'inherit', fontSize: 12 },
+          }, t(mode === 'session' ? 'history.topicSwitch' : 'history.sessionSwitch'))
+        : null
+
+      const panel = h('div', {
+        ref: panelRef,
+        'data-ink-history': '1',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': title,
+        tabIndex: -1,
+        style: {
+          width: 'min(420px, 100%)', maxWidth: '100%', height: '100%', maxHeight: '100%',
+          overflowY: 'auto', boxSizing: 'border-box', padding: '16px',
+          background: C.layer1, color: C.text, borderLeft: '1px solid ' + C.border,
+          boxShadow: '-6px 0 24px #0002',
+        },
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 12 } },
+        h('h2', { style: { margin: 0, fontSize: 16, color: C.text } }, title),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } }, switchButton, closeButton)),
+      mode === 'topic' && topic ? h('div', { style: { fontSize: 13, color: C.muted, marginBottom: 10, overflowWrap: 'anywhere' } }, topic.label || topic.question || topic.id) : null,
+      jobCard,
+      hasMore ? h('div', { style: { fontSize: 12, color: C.muted, marginBottom: 8 } }, t('history.partial')) : null,
+      cur.error !== null ? h('div', { role: 'alert', 'data-ink-history-error': '1', style: { fontSize: 12, color: C.error, marginBottom: 8, overflowWrap: 'anywhere' } }, `${t('history.loadError')}: ${cur.error}`) : null,
+      rows.length === 0
+        ? h('div', { style: { color: C.muted, fontSize: 13 } }, t('history.empty'))
+        : h('ul', { style: { listStyle: 'none', margin: 0, padding: 0 } },
+            rows.map((event, index) => {
+              const when = historyTimeText(event.at)
+              return h('li', {
+                key: event.seq > 0 ? `s-${event.seq}` : `e-${index}`,
+                'data-ink-event': String(event.seq > 0 ? event.seq : index),
+                'data-ink-event-kind': event.kind,
+                style: { borderBottom: '1px solid ' + C.border, padding: '8px 0' },
+              },
+              h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', gap: 8, fontSize: 13 } },
+                when ? h('span', { style: { color: C.muted, fontSize: 11 } }, when) : null,
+                h('span', { style: { color: C.text, fontWeight: 600 } }, historyKindText(event.kind)),
+                event.ref ? h('span', { style: { color: C.muted, fontSize: 12 } }, event.ref) : null,
+                event.jobId && event.jobId !== event.ref ? h('span', { style: { color: C.muted, fontSize: 12 } }, event.jobId) : null),
+              event.text ? h('div', { style: { color: C.text, fontSize: 13, marginTop: 4, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, event.text) : null)
+            })),
+      hasMore ? h('div', { style: { paddingTop: 10 } },
+        h('button', {
+          type: 'button', 'data-ink-load-more': '1', disabled: cur.busy === true, onClick: loadEarlier,
+          style: { background: 'transparent', color: C.text, border: '1px solid ' + C.border, borderRadius: 6, padding: '6px 10px', cursor: cur.busy ? 'default' : 'pointer', font: 'inherit', fontSize: 12, opacity: cur.busy ? 0.6 : 1 },
+        }, cur.busy ? t('history.loading') : t('history.loadMore'))) : null)
+
+      return h('div', {
+        'data-ink-history-overlay': '1',
+        onClick: (event) => { if (event && event.target === event.currentTarget && typeof onClose === 'function') onClose() },
+        onKeyDown: (event) => {
+          if (event && event.key === 'Escape') {
+            if (typeof event.preventDefault === 'function') event.preventDefault()
+            if (typeof onClose === 'function') onClose()
+          }
+        },
+        style: { position: 'fixed', inset: 0, zIndex: 1000, background: 'rgba(0,0,0,0.45)', display: 'flex', justifyContent: 'flex-end', alignItems: 'stretch' },
+      }, panel)
+    }
+
+    // Ink owns the pins. Panning, zoom and selection are local, never ledger writes.
+    function InkBoard({ board, sessionId, onInspect }) {
+      const topics = Array.isArray(board?.topics) ? board.topics : []
+      const [id, choose] = React.useState(null)
+      const [drawer, openDrawerState] = React.useState(null)
+      const tokenRef = React.useRef(0)
+      const topic = topics.find(entry => entry && entry.id === id) ?? topics[0]
+      const btn = { color: C.muted, background: 'transparent', border: 0, cursor: 'pointer', padding: '7px 9px', fontSize: 13 }
+      const openDrawer = (next) => {
+        tokenRef.current += 1
+        openDrawerState({ ...next, token: tokenRef.current })
+      }
+      const closeDrawer = () => openDrawerState(null)
+      const chooseTopic = (nextId) => { choose(nextId); closeDrawer() }
+      const openTopic = () => { if (topic) openDrawer({ mode: 'topic', topicId: topic.id, jobId: '' }) }
+      const openJob = (jobId) => { if (topic) openDrawer({ mode: 'job', topicId: topic.id, jobId: String(jobId ?? '') }) }
+      const openSession = () => openDrawer({ mode: 'session', topicId: '', jobId: '' })
+      const drawerTopic = drawer && drawer.mode !== 'session'
+        ? (topics.find(entry => entry && entry.id === drawer.topicId) ?? null)
+        : null
+      const onSwitch = drawer === null ? null : drawer.mode === 'session' ? (topic ? openTopic : null) : openSession
+      const drawerNode = drawer === null ? null : h(InkHistory, {
+        key: `${drawer.mode}:${drawer.topicId ?? ''}:${drawer.jobId ?? ''}:${drawer.token}`,
+        board, topic: drawerTopic, mode: drawer.mode, jobId: drawer.jobId, token: drawer.token,
+        sessionId, onClose: closeDrawer, onSwitch,
+      })
+      return h('div', { 'data-ink-board': '1', style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, color: C.text } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', borderBottom: '1px solid ' + C.border, flexWrap: 'wrap' } },
+          h('strong', { style: { fontSize: 15 } }, t('board.title')),
+          topics.length > 0 && h('select', {
+            'aria-label': t('board.topic'), value: topic.id, onChange: e => chooseTopic(e.target.value),
+            style: { color: C.text, background: C.layer1, border: '1px solid ' + C.border, borderRadius: 7, padding: '6px 8px', maxWidth: '52%', fontSize: 13 },
+          }, ...topics.map(entry => h('option', { key: entry.id, value: entry.id }, entry.label || entry.question || entry.id))),
+          board?.total > topics.length && h('small', { style: { color: C.muted } }, t('board.latest')),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 2, marginLeft: 'auto', flexWrap: 'wrap' } },
+            h('button', { type: 'button', 'data-ink-all': '1', disabled: !topic, style: { ...btn, opacity: topic ? 1 : 0.45 }, onClick: openTopic }, t('history.all')),
+            h('button', { type: 'button', 'data-ink-session': '1', style: btn, onClick: openSession }, t('history.session')),
+            h('button', { type: 'button', style: btn, onClick: onInspect }, t('board.inspect')))),
+        topic ? h(InkSheet, { key: topic.id + '/' + topic.revision, board, topic, choose: chooseTopic, btn, openJob, openTopic })
+          : h('div', { style: { margin: 'auto', padding: 32, textAlign: 'center', color: C.muted, lineHeight: 1.8 } },
+              t(board ? 'board.empty' : 'board.unavailable')),
+        drawerNode)
+    }
+
+    function InkSheet({ board, topic, choose, btn, openJob, openTopic }) {
+      const frame = React.useRef(null)
+      const drag = React.useRef(null)
+      const [size, resize] = React.useState({ w: 1000, h: 620 })
+      const [pan, move] = React.useState(null)
+      const [selected, select] = React.useState(null)
+      const [expandedWork, setExpandedWork] = React.useState(null)
+      React.useLayoutEffect(() => {
+        const el = frame.current
+        if (!el) return
+        if (el.clientWidth && el.clientHeight) resize({ w: el.clientWidth, h: el.clientHeight })
+        if (typeof ResizeObserver !== 'function') return
+        const observer = new ResizeObserver(([entry]) => {
+          const { width: w, height: h } = entry.contentRect
+          if (w && h) { resize({ w, h }); move(null) }
+        })
+        observer.observe(el)
+        return () => observer.disconnect()
+      }, [])
+      const narrow = size.w < 720
+      const w = 254, height = 150
+      const topicWorks = cleanWorks(topic)
+      const rawWorkTotal = Number(topic.workTotal)
+      const workTotal = Number.isFinite(rawWorkTotal) && rawWorkTotal >= 0 ? rawWorkTotal : topicWorks.length
+      const showAllWork = expandedWork === String(topic.id ?? '')
+      const visibleWorks = showAllWork ? topicWorks : topicWorks.slice(0, 2)
+      const workLayout = topicWorks.length > 0
+      const workH = 170, workExtraY = 558, workExtraStepY = workH + 24
+      const j = topic.judgment
+      const sources = refs => (refs ?? []).map(id => board.sources[id]).filter(Boolean)
+      const quote = sources(topic.refs)[0]
+      const obs = topic.observation
+      const pins = []
+      const pin = (key, label, text, x, y, refs, tone, extra) => {
+        if (text) pins.push({ key, label, text, x, y, refs, tone, extra })
+      }
+      const boardText = key => t(`board.${key}`)
+      const green = 'light-dark(#166953,#86dbc3)'
+      const ochre = 'light-dark(#8d5617,#edbc79)'
+      const plum = 'light-dark(#795495,#d4abe7)'
+      const origin = topic.origin === 'ink-compile' || topic.origin === 'ink' ? 'ink' : topic.origin === 'mind' ? 'mind' : 'question'
+      const standaloneJob = topicWorks.length > 0 && topic.id === topicWorks[0].id && !topic.question
+      const focusText = topic.question || topic.summary || topic.label || (topicWorks[0] && (topicWorks[0].label || topicWorks[0].goal)) || ''
+      const sourceY = 0
+      const priorY = workLayout ? 190 : 206
+      const focusY = workLayout ? 0 : 92
+      const sideY = workLayout ? 0 : 92
+      const row2Y = workLayout ? 190 : 206
+      const row3Y = workLayout ? 380 : 412
+      pin('source', quote?.role === 'user' ? 'user' : 'assistant', quote?.text, 0, sourceY, topic.refs, C.muted)
+      pin('prior', j?.prior ? 'prior' : 'premise', j?.prior || topic.premise, 0, priorY, [], C.muted)
+      pin('focus', topic.question ? origin : standaloneJob ? 'work' : 'clue', focusText, 325, focusY, topic.refs, green,
+        [topic.impact, topic.stopWhen && t('board.stop') + topic.stopWhen, topic.closed ? t('board.closed') : null].filter(Boolean))
+      if (j) {
+        pin('evidence', 'evidence', j.evidence, 650, 0, j.refs, green)
+        pin('change', ['refuted','supported','inconclusive'].includes(j.verdict) ? j.verdict : 'change', j.change, 650, row2Y, j.refs, green)
+        pin('unknown', 'unknown', j.unknown, 650, row3Y, [], ochre)
+      } else if (topic.closed) {
+        pin('closed', 'closed', t('board.closed'), 650, sideY, [], C.muted)
+      } else if (topic.question) {
+        const status = obs?.inspectionStarted ? 'started' : obs?.inspectionAuthorized === false ? 'notStarted' : 'pending'
+        pin('check', 'check', boardText(status), 650, sideY, [], ochre)
+      }
+      if (topic.link) pin('link', 'link', topic.link.reason, workLayout ? 0 : 325, row3Y, topic.link.refs, plum, [topic.linkedQuestion])
+      if (!j && topic.impact && !topic.link) pin('impact', 'impact', topic.impact, workLayout ? 650 : 325, workLayout ? 190 : 320, [], green)
+      const workPins = []
+      const workExtras = []
+      visibleWorks.forEach((work, index) => {
+        let x = 325, y = 170
+        if (index === 1) { x = 325; y = 360 }
+        else if (index >= 2) {
+          const k = index - 2
+          x = (k % 3) * 325
+          y = workExtraY + Math.floor(k / 3) * workExtraStepY
+        }
+        workPins.push({
+          key: `job-${work.id}`, kind: 'work', work,
+          x, y, height: workH, refs: [], tone: C.warn,
+        })
+      })
+      const extraSpecs = []
+      const hiddenWorkCount = topicWorks.length - visibleWorks.length
+      if (hiddenWorkCount > 0) {
+        extraSpecs.push({
+          key: 'more-work', attrs: { 'data-ink-more-work': '1' },
+          label: `${t('board.moreWork')} (${hiddenWorkCount})`,
+          onClick: () => setExpandedWork(String(topic.id ?? '')),
+        })
+      } else if (workTotal > topicWorks.length) {
+        extraSpecs.push({
+          key: 'more-work-history', attrs: { 'data-ink-more-work-history': '1' },
+          label: `${t('board.moreWorkHistory')} (${workTotal - topicWorks.length})`,
+          onClick: () => { if (typeof openTopic === 'function') openTopic() },
+        })
+      }
+      extraSpecs.forEach((extra, offset) => {
+        const count = visibleWorks.length
+        let x = 325, y = 170
+        if (count > 2) {
+          x = 0
+          y = workExtraY + Math.ceil((count - 2) / 3) * workExtraStepY
+        } else if (count === 2) {
+          x = 325
+          y = 538
+        } else if (count === 1) {
+          x = 325
+          y = 360 + offset * 52
+        } else {
+          x = 325
+          y = 170 + offset * 52
+        }
+        workExtras.push({ ...extra, x, y, height: 44 })
+      })
+      const byKey = key => pins.find(pin => pin.key === key) ?? workPins.find(pin => pin.key === key)
+      const lines = []
+      function connect(a, b, dashed = false) {
+        const start = byKey(a), end = byKey(b)
+        if (!start || !end) return
+        const vertical = end.x === start.x
+        const x = start.x + (vertical ? w / 2 : w), y = start.y + (vertical ? height : height / 2)
+        const x2 = end.x + (vertical ? w / 2 : 0), y2 = end.y + (vertical ? 0 : height / 2)
+        const mid = (x + x2) / 2
+        lines.push(h('path', { key: a + b, d: vertical ? 'M' + x + ' ' + y + ' V' + y2 :
+          'M' + x + ' ' + y + ' C' + mid + ' ' + y + ' ' + mid + ' ' + y2 + ' ' + x2 + ' ' + y2,
+          fill: 'none', stroke: dashed ? plum : C.muted, opacity: .68, strokeWidth: 1.6, strokeDasharray: dashed ? '5 5' : undefined }))
+      }
+      connect('source','focus')
+      connect('prior','focus')
+      connect('focus','evidence')
+      connect('focus','check')
+      connect('evidence','change')
+      connect('change','unknown')
+      const focusPin = byKey('focus')
+      const linkPin = byKey('link')
+      if (workLayout && focusPin && linkPin) {
+        const channel = focusPin.x - 20
+        lines.push(h('path', {
+          key: 'focus-link',
+          d: `M ${focusPin.x} ${focusPin.y + height / 2} H ${channel} V ${linkPin.y + height / 2} H ${linkPin.x + w}`,
+          fill: 'none', stroke: plum, opacity: .68, strokeWidth: 1.6, strokeDasharray: '5 5',
+        }))
+      } else {
+        connect('focus','link',true)
+      }
+      connect('focus','impact')
+      if (focusPin && workPins.length > 0) {
+        const startX = focusPin.x
+        const startY = focusPin.y + height / 2
+        const channel = focusPin.x - 35
+        for (const p of workPins) {
+          const lane = p.y - 10
+          const center = p.x + w / 2
+          lines.push(h('path', {
+            key: 'focus-' + p.key,
+            d: `M ${startX} ${startY} H ${channel} V ${lane} H ${center} V ${p.y}`,
+            fill: 'none', stroke: C.muted, opacity: .68, strokeWidth: 1.6,
+          }))
+        }
+      }
+      const placed = [...pins, ...workPins, ...workExtras]
+      const left = placed.length ? Math.min(...placed.map(p => p.x)) : 0
+      const top = placed.length ? Math.min(...placed.map(p => p.y)) : 0
+      const width = placed.length ? Math.max(...placed.map(p => p.x)) + w - left : 908
+      const bottom = placed.length ? Math.max(...placed.map(p => p.y + (p.height ?? height))) : 620
+      const fit = Math.max(.2, Math.min(1.08, (size.w - 52) / width, (size.h - 54) / Math.max(1, bottom - top)))
+      const view = pan ?? { k: fit, x: (size.w - width * fit) / 2 - left * fit, y: (size.h - (bottom-top)*fit) / 2 - top * fit }
+      const zoom = delta => {
+        const k = Math.min(2, Math.max(.2, view.k * delta))
+        const around = (v, c) => c + (v - c) * k / view.k
+        move({ k, x: around(view.x, size.w/2), y: around(view.y, size.h/2) })
+      }
+      const active = byKey(selected)
+      const card = p => h('button', {
+        key: p.key, type: 'button', 'data-ink-pin': p.key, 'aria-expanded': active === p,
+        onClick: () => select(active === p ? null : p.key),
+        style: {
+          position: narrow ? 'relative' : 'absolute', left: narrow ? 0 : p.x, top: narrow ? 0 : p.y,
+          boxSizing: 'border-box', width: narrow ? '100%' : w, height: narrow ? 'auto' : height, minHeight: 100,
+          borderRadius: 10, textAlign: 'left', cursor: 'pointer', padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: 9,
+          color: C.text, border: '1px solid ' + (active === p || p.key === 'focus' ? p.tone : C.border),
+          background: p.key === 'focus' ? 'light-dark(#e9f6ee,#18382e)' : C.base,
+          boxShadow: active === p ? '0 0 0 2px ' + p.tone : '0 3px 9px #0000000a', fontFamily: 'inherit',
+        },
+      },
+      h('span', { style: { color: p.tone, fontSize: 13, fontWeight: 560, display: 'flex', alignItems: 'center', gap: 7 } },
+        h('span', { style: { background: p.tone, width: 7, height: 7, borderRadius: 9 } }), boardText(p.label)),
+      h('span', { style: { lineHeight: 1.55, fontSize: p.key === 'focus' ? 17 : 15, fontWeight: p.key === 'focus' ? 640 : 460,
+        display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: p.key === 'focus' ? 3 : 4, overflow: 'hidden', overflowWrap: 'anywhere' } }, p.text))
+      const workCard = p => {
+        const work = p.work
+        const risky = workIsRisky(work)
+        const statusColor = risky ? C.warn : (work.status === 'running' || work.status === 'starting' ? C.brand : C.muted)
+        const lineStyle = { fontSize: 11, lineHeight: '15px', color: C.text, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', overflowWrap: 'anywhere' }
+        return h('button', {
+          key: p.key, type: 'button', 'data-ink-pin': p.key,
+          'aria-label': `${work.id} ${work.label} ${workStatusText(work.status)}`.trim(),
+          onClick: () => { if (typeof openJob === 'function') openJob(work.id) },
+          style: {
+            position: narrow ? 'relative' : 'absolute', left: narrow ? 0 : p.x, top: narrow ? 0 : p.y,
+            boxSizing: 'border-box', width: narrow ? '100%' : w, height: narrow ? 'auto' : workH, minHeight: 100,
+            borderRadius: 10, textAlign: 'left', cursor: 'pointer', padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: 4,
+            color: C.text, border: risky ? '2px solid ' + C.warn : '1px solid ' + C.border,
+            background: risky ? 'light-dark(#fff4e0,#3a2a12)' : C.base,
+            boxShadow: risky ? '0 0 0 1px ' + C.warn : '0 3px 9px #0000000a', fontFamily: 'inherit', overflow: 'hidden',
+          },
+        },
+        h('span', { style: { color: C.warn, fontSize: 11, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 } },
+          h('span', { style: { background: C.warn, width: 7, height: 7, borderRadius: 9, flex: 'none' } }),
+          h('span', null, t('board.work')),
+          h('span', { style: { marginLeft: 'auto', color: statusColor, fontSize: 11, fontWeight: 600, maxWidth: '62%', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, work.review ? t('history.review') : workStatusText(work.status))),
+        h('span', { style: { fontSize: 13, fontWeight: 620, lineHeight: '17px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, `${work.id}${work.label ? ' · ' + work.label : ''}`),
+        h('span', { style: { fontSize: 12, lineHeight: '17px', color: C.text, display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 2, overflow: 'hidden', overflowWrap: 'anywhere' } }, work.goal),
+        work.question ? h('span', { title: work.question, style: lineStyle }, `${t('board.questionPending')} ${work.question}`) : null,
+        work.steer ? h('span', { title: work.steer, style: lineStyle }, `${t('board.steerSent')} ${work.steer}`) : null,
+        work.reason ? h('span', { title: work.reason, style: lineStyle }, `${t('board.stopReason')} ${work.reason}`) : null,
+        work.overdue ? h('span', { style: { fontSize: 11, lineHeight: '15px', color: C.warn, fontWeight: 600 } }, t('board.overdue')) : null)
+      }
+      const extraButton = (item, stacked) => h('button', {
+        key: item.key, type: 'button', ...item.attrs, onClick: item.onClick,
+        style: {
+          position: stacked ? 'relative' : 'absolute', left: stacked ? 0 : item.x, top: stacked ? 0 : item.y,
+          boxSizing: 'border-box', width: stacked ? '100%' : w, minHeight: 44, padding: '10px 14px',
+          borderRadius: 10, border: '1px dashed ' + C.border, background: C.base, color: C.muted,
+          cursor: 'pointer', font: 'inherit', fontSize: 13, textAlign: 'left',
+        },
+      }, item.label)
+      const control = (label, text, fn) => h('button', { type: 'button', 'aria-label': boardText(label), title: boardText(label), style: { ...btn, minWidth: 34, textAlign: 'center' }, onClick: fn }, text)
+      return h('div', { style: { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, background: C.layer1 } },
+        h('div', {
+          ref: frame, 'data-ink-surface': '1',
+          style: { flex: 1, minHeight: 0, position: 'relative', overflow: narrow ? 'auto' : 'hidden',
+            backgroundImage: 'radial-gradient(' + C.borderStrong + ' 0.85px,transparent 1px)', backgroundSize: '20px 20px',
+            touchAction: narrow ? 'pan-y' : 'none', cursor: narrow ? 'auto' : 'grab' },
+          onPointerDown: e => {
+            if (narrow || e.button !== 0 || e.target.closest('button,section') || drag.current) return
+            e.currentTarget.setPointerCapture(e.pointerId)
+            drag.current = { id: e.pointerId, x: e.clientX, y: e.clientY, view }
+          },
+          onPointerMove: e => {
+            const d = drag.current
+            if (!d || d.id !== e.pointerId) return
+            const dx = e.clientX-d.x, dy = e.clientY-d.y
+            if (Math.hypot(dx, dy) > 4) move({ ...d.view, x: d.view.x+dx, y: d.view.y+dy })
+          },
+          onLostPointerCapture: () => { drag.current = null },
+        },
+        narrow ? h('div', { style: { padding: 18, display: 'grid', gap: 14 } },
+            ...pins.map(card), ...workPins.map(workCard), ...workExtras.map(item => extraButton(item, true))) :
+          h('div', { style: { position: 'absolute', transformOrigin: '0 0', transform: 'translate(' + view.x + 'px,' + view.y + 'px) scale(' + view.k + ')' } },
+            h('svg', { width: Math.max(1, width + 4), height: bottom, 'aria-hidden': true, style: { position: 'absolute', pointerEvents: 'none' } }, ...lines),
+            ...pins.map(card), ...workPins.map(workCard), ...workExtras.map(item => extraButton(item, false))),
+        active && h('section', { 'data-ink-detail': active.key, 'aria-label': boardText(active.label),
+          style: { position: narrow ? 'sticky' : 'absolute', bottom: 10, right: 12, width: narrow ? 'auto' : 350, margin: narrow ? '0 10px' : 0,
+            maxHeight: '76%', overflowY: 'auto', background: C.base, border: '1px solid ' + C.borderStrong,
+            borderRadius: 12, padding: '12px 18px', boxShadow: '0 6px 26px #0002', fontSize: 14, lineHeight: 1.65, overflowWrap: 'anywhere' } },
+          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
+            h('strong', { style: { color: active.tone } }, boardText(active.label)), control('close','×',()=>select(null))),
+          active.key !== 'source' && h('p', null, active.text),
+          ...(active.extra ?? []).map((line,i) => h('p', { key: i, style: { color: C.muted } }, line)),
+          ...(active.refs ?? []).map(ref => {
+            const src = board.sources[ref]
+            return h('div', { key: ref, style: { borderTop: '1px solid ' + C.border, padding: '9px 0', whiteSpace: 'pre-wrap' } },
+              h('small', { style: { color: C.muted } }, ref + ' · ' + boardText(src ? src.role : 'missing')),
+              src && h('div', null, src.text + (src.truncated ? '…' : '')))
+          }),
+          active.key === 'link' && board.topics.some(item => item.id === topic.link.target) &&
+            h('button', { type: 'button', style: { ...btn, color: plum }, onClick: () => choose(topic.link.target) }, t('board.follow')))),
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, borderTop: '1px solid ' + C.border, padding: '6px 14px', color: C.muted, background: C.base, fontSize: 12 } },
+          h('span', null, t(narrow ? 'board.tap' : 'board.hint')),
+          !narrow && h('div', null, control('out','−',()=>zoom(1/1.2)), control('fit',Math.round(view.k*100)+'%',()=>move(null)), control('in','+',()=>zoom(1.2)))))
+    }
+
     function MiOpIIkView(props) {
       const { sessionId, useProjection } = props ?? {}
       const snapshot = typeof useProjection === 'function' ? useProjection('miopiikBackstage') : undefined
-      const [tab, setTab] = React.useState('graph')
+      const [tab, setTab] = React.useState('board')
       const shellRef = React.useRef(null)
       const [width, setWidth] = React.useState(0)
       React.useEffect(() => {
@@ -1825,6 +2424,7 @@ window.__ModuleLoader__.load({
         setTab('graph')
       }
       const tabs = [
+        ['board', t('board.title')],
         ['graph', t('tab.graph')],
         ...(wide ? [] : [['list', t('tab.list')]]),
         ['stream', t('tab.stream')],
@@ -1865,6 +2465,9 @@ window.__ModuleLoader__.load({
             zIndex: 1,
           },
         },
+        tab === 'board' ? h(InkBoard, {
+          key: sessionId, sessionId, board: snapshot?.board, onInspect: () => setTab('graph'),
+        }) : h(React.Fragment, null,
         h(
           'div',
           {
@@ -1912,11 +2515,11 @@ window.__ModuleLoader__.load({
               label,
             ),
           ),
-          h(
+          rightbar?.openTab && h(
             'button',
             {
               type: 'button',
-              onClick: () => rightbar?.openTab?.('miopiik'),
+              onClick: () => rightbar.openTab('miopiik'),
               title: t('rightbar.open'),
               style: {
                 marginLeft: 'auto',
@@ -1980,6 +2583,7 @@ window.__ModuleLoader__.load({
                   onOpenGraph: openGraph,
                 }),
         ),
+      )
       )
     }
 
@@ -3322,6 +3926,104 @@ window.__ModuleLoader__.load({
     }
 
     const zh = {
+      'board.title': 'Ink 工作台',
+      'board.inspect': '查看诊断',
+      'board.topic': '切换线索',
+      'board.latest': '最近 12 条',
+      'board.empty': '还没有展开的线索',
+      'board.unavailable': '暂时没有画板数据',
+      'board.user': '用户原话摘录',
+      'board.assistant': '对话回复摘录',
+      'board.prior': '原先的判断',
+      'board.premise': '出发点',
+      'board.ink': 'Ink 提出的问题',
+      'board.mind': 'Mind 提出的问题',
+      'board.question': '待查的问题',
+      'board.clue': 'Ink 留下的线索',
+      'board.evidence': '判断依据',
+      'board.refuted': '修正后的建议',
+      'board.supported': '得到支持的建议',
+      'board.inconclusive': '暂时的判断',
+      'board.change': '建议',
+      'board.unknown': '还不确定',
+      'board.check': '核验记录',
+      'board.started': '已启动核验，尚未记录判断。',
+      'board.notStarted': '没有启动新核验的记录。',
+      'board.pending': '尚未确认核验已启动。',
+      'board.impact': '影响的决定',
+      'board.stop': '何时停止核验 · ',
+      'board.link': '可能的关联',
+      'board.follow': '展开关联问题',
+      'board.missing': '暂无可用摘录',
+      'board.tap': '点选便签查看详情',
+      'board.hint': '拖动空白处平移，点选便签查看详情',
+      'board.close': '关闭详情',
+      'board.fit': '适应画布',
+      'board.in': '放大',
+      'board.out': '缩小',
+      'board.closed': '线索已关闭',
+      'board.work': 'Operator',
+      'board.starting': '等待启动确认',
+      'board.running': '已启动',
+      'board.stalled': '已停滞',
+      'board.timeout': '超时未确认停止',
+      'board.stopping': '已请求停止，待确认',
+      'board.canceled': '已确认停止',
+      'board.done': '已完成',
+      'board.failed': '已失败',
+      'board.late': '结果晚到',
+      'board.overdue': '已逾期',
+      'board.questionPending': '待答复的问题',
+      'board.steerSent': '纠偏已发出（不表示生效）',
+      'board.stopReason': '停止原因',
+      'board.moreWork': '更多工作',
+      'board.moreWorkHistory': '更早的工作见记录',
+      'history.title': '本线索的动作',
+      'history.sessionTitle': '本会话动作',
+      'history.close': '关闭记录',
+      'history.empty': '暂无记录',
+      'history.partial': '只展示最近记录',
+      'history.all': '本线索动作',
+      'history.session': '本会话动作',
+      'history.topicSwitch': '本线索动作',
+      'history.sessionSwitch': '本会话动作',
+      'history.loadMore': '加载更早记录',
+      'history.loading': '加载中…',
+      'history.loadError': '加载失败',
+      'history.goal': '目标',
+      'history.boundary': '边界',
+      'history.none': '未记录',
+      'history.questionPending': '待答复的问题',
+      'history.steerSent': '纠偏已发出（不表示生效）',
+      'history.review': '结果待复核',
+      'history.stopReason': '停止原因',
+      'history.overdue': '已逾期',
+      'history.clue': '线索',
+      'history.inquiry': '询问',
+      'history.link': '关联',
+      'history.judgment': '判断',
+      'history.ack': '结果已送达 Mind',
+      'history.dispatch': '已委派',
+      'history.started': '已启动',
+      'history.stalled': '已停滞',
+      'history.timeout': '已超时',
+      'history.stopRequest': '请求停止',
+      'history.canceled': '已确认停止',
+      'history.done': '任务完成',
+      'history.failed': '已失败',
+      'history.late': '结果晚到',
+      'history.steer': '纠偏已发出',
+      'history.asked': '已提问',
+      'history.answered': 'Ink 给出答复',
+      'history.delivered': '发送了回答',
+      'history.undelivered': '未送达',
+      'history.report': '报告',
+      'history.merged': '已合并',
+      'history.abandoned': '已放弃',
+      'history.action': '动作',
+      'history.verdict': '判断结论',
+      'history.archived': '已归档',
+      'history.unknown': '记录',
       'presence.label': '后台任务',
       'presence.title': '打开后台面板',
       'drawer.title': '后台',
@@ -3332,7 +4034,7 @@ window.__ModuleLoader__.load({
       'tab.running': '运行中',
       'tab.drafts': '草稿',
       'tab.letter': '交接记录',
-      'view.miopiik': 'MiOpIIk',
+      'view.miopiik': 'Ink 工作台',
       'tab.graph': '鱼骨',
       'tab.list': '清单',
       'tab.stream': '流水',
@@ -3366,7 +4068,7 @@ window.__ModuleLoader__.load({
       'ctx.candidates': '对话编译候选',
       'ctx.empty': '还没有内容。',
       'ctx.offline': '后台还没准备好。',
-      'rightbar.title': 'Ink',
+      'rightbar.title': 'Ink 诊断',
       'rightbar.inbox': '收件箱（未读）',
       'rightbar.inboxEmpty': '没有待读的预览。',
       'rightbar.open': '在右侧栏打开',
@@ -3657,6 +4359,104 @@ window.__ModuleLoader__.load({
     }
 
     const en = {
+      'board.title': 'Ink board',
+      'board.inspect': 'Diagnostics',
+      'board.topic': 'Choose thread',
+      'board.latest': 'Latest 12',
+      'board.empty': 'No active threads',
+      'board.unavailable': 'Board data unavailable',
+      'board.user': 'User excerpt',
+      'board.assistant': 'Reply excerpt',
+      'board.prior': 'Previous view',
+      'board.premise': 'Premise',
+      'board.ink': 'Question from Ink',
+      'board.mind': 'Question from Mind',
+      'board.question': 'Question',
+      'board.clue': 'Ink’s lead',
+      'board.evidence': 'Evidence cited',
+      'board.refuted': 'Revised advice',
+      'board.supported': 'Supported advice',
+      'board.inconclusive': 'Tentative view',
+      'board.change': 'Advice',
+      'board.unknown': 'Still unknown',
+      'board.check': 'Inspection',
+      'board.started': 'Inspection started. No judgment recorded yet.',
+      'board.notStarted': 'No new inspection was started.',
+      'board.pending': 'No confirmed inspection start.',
+      'board.impact': 'Decision at stake',
+      'board.stop': 'Stop condition · ',
+      'board.link': 'Possible connection',
+      'board.follow': 'Open related question',
+      'board.missing': 'Excerpt unavailable',
+      'board.tap': 'Tap a note for details',
+      'board.hint': 'Drag to pan. Select a note for details.',
+      'board.close': 'Close details',
+      'board.fit': 'Fit board',
+      'board.in': 'Zoom in',
+      'board.out': 'Zoom out',
+      'board.closed': 'Thread closed',
+      'board.work': 'Operator',
+      'board.starting': 'Awaiting start confirmation',
+      'board.running': 'Started',
+      'board.stalled': 'Stalled',
+      'board.timeout': 'Timed out, stop unconfirmed',
+      'board.stopping': 'Stop requested, awaiting confirmation',
+      'board.canceled': 'Stop confirmed',
+      'board.done': 'Completed',
+      'board.failed': 'Failed',
+      'board.late': 'Late result',
+      'board.overdue': 'Overdue',
+      'board.questionPending': 'Question awaiting reply',
+      'board.steerSent': 'Correction sent (effect not confirmed)',
+      'board.stopReason': 'Stop reason',
+      'board.moreWork': 'More work',
+      'board.moreWorkHistory': 'Earlier work in history',
+      'history.title': 'Actions in this thread',
+      'history.sessionTitle': 'Actions in this session',
+      'history.close': 'Close records',
+      'history.empty': 'No history yet',
+      'history.partial': 'Only recent records shown',
+      'history.all': 'Thread actions',
+      'history.session': 'Session actions',
+      'history.topicSwitch': 'Thread actions',
+      'history.sessionSwitch': 'Session actions',
+      'history.loadMore': 'Load earlier records',
+      'history.loading': 'Loading…',
+      'history.loadError': 'Could not load',
+      'history.goal': 'Goal',
+      'history.boundary': 'Boundary',
+      'history.none': 'Not recorded',
+      'history.questionPending': 'Question awaiting reply',
+      'history.steerSent': 'Correction sent (effect not confirmed)',
+      'history.review': 'Needs review',
+      'history.stopReason': 'Stop reason',
+      'history.overdue': 'Overdue',
+      'history.clue': 'Clue',
+      'history.inquiry': 'Inquiry',
+      'history.link': 'Link',
+      'history.judgment': 'Judgment',
+      'history.ack': 'Delivered to Mind',
+      'history.dispatch': 'Dispatched',
+      'history.started': 'Started',
+      'history.stalled': 'Stalled',
+      'history.timeout': 'Timed out',
+      'history.stopRequest': 'Stop requested',
+      'history.canceled': 'Stop confirmed',
+      'history.done': 'Task completed',
+      'history.failed': 'Failed',
+      'history.late': 'Late result',
+      'history.steer': 'Correction sent',
+      'history.asked': 'Asked',
+      'history.answered': 'Ink replied',
+      'history.delivered': 'Answer sent',
+      'history.undelivered': 'Not delivered',
+      'history.report': 'Report',
+      'history.merged': 'Merged',
+      'history.abandoned': 'Abandoned',
+      'history.action': 'Action',
+      'history.verdict': 'Verdict',
+      'history.archived': 'Archived',
+      'history.unknown': 'Record',
       'tab.graph': 'Fishbone',
       'tab.list': 'List',
       'tab.stream': 'Stream',
@@ -3690,7 +4490,7 @@ window.__ModuleLoader__.load({
       'ctx.candidates': 'Conversation candidates',
       'ctx.empty': 'Nothing yet.',
       'ctx.offline': 'Backstage is not ready.',
-      'rightbar.title': 'Ink',
+      'rightbar.title': 'Ink diagnostics',
       'rightbar.inbox': 'Inbox (unread)',
       'rightbar.inboxEmpty': 'No unread previews.',
       'rightbar.open': 'Open in sidebar',
@@ -3704,7 +4504,7 @@ window.__ModuleLoader__.load({
       'tab.running': 'Running',
       'tab.drafts': 'Drafts',
       'tab.letter': 'Handoff record',
-      'view.miopiik': 'MiOpIIk',
+      'view.miopiik': 'Ink board',
       'tab.audit': 'Audit',
       'graph.title': 'Fishbone graph',
       'graph.empty': 'No branches yet.',

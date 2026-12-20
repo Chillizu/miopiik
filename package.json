@@ -1,6 +1,6 @@
 {
   "name": "miopiik-dsh",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "type": "module",
   "description": "MiOpIIk Agent adds background tasks, conversation memory, and reviewable results to DeepSeek Harness (DSH) Web.",
   "license": "MIT",

@@ -149,9 +149,10 @@ export function renderInquiryLine(branch) {
   if (judgment !== null && judgment !== undefined && judgment.revision === inquiry.revision) {
     if (judgment.acknowledged === true) return ''
     const unknown = judgment.unknown === '' ? '' : `；仍未知：${judgment.unknown}`
-    return `[研究] ${branch.id}「${inquiry.question}」：${judgment.evidence} → ${judgment.change}${unknown}`
+    return `[研究] ${branch.id} 核验：${judgment.evidence} → ${judgment.change}${unknown}`
   }
   const inspectable = inquiry.materials.length > 0 && branch.inspection !== null && branch.inspection !== undefined && branch.inspection.inquiryRevision === inquiry.revision
-  const evidence = inspectable ? `核验 ${inquiry.materials[0]}` : '只留问题，不做推断'
+  const evidence = inspectable ? `核验 ${inquiry.materials[0]}` :
+    inquiry.observation?.inspectionAuthorized === false ? '材料未核准，未派发，只留问题，不做推断' : '只留问题，不做推断'
   return `[研究] ${branch.id}「${inquiry.question}」待弄清；会改变：${inquiry.decisionImpact}（${evidence}）`
 }

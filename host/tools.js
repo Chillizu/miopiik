@@ -1,16 +1,5 @@
-/**
- * Mind 的窄工具面 —— SPEC §1.8 / §3.3 / §4.3。
- *
- * 全部是「对话级 + 查询/召回」，长程执行能力不在这里：
- *  ink_status / ink_loops / ink_facts / ink_inbox / ink_epoch / ink_brief / ink_dispatch / ink_commit
- * 长程执行能力不在这里；Operator 的派发是后续批次的事。
- * 工具只读写本会话的 Ink 账本，不写对话、不直接回复用户。
- * 子 agent（Operator）在 index.js 里被 restrict 掉这组工具。
- */
-
+/** Mind 的对话、查询和派发工具。Operator 使用单独的提问与报告通道。 */
 import { LOOP_TYPES } from './loops.js'
-import { mkdir, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
 
 const RESULT_SCHEMA = { type: 'object', additionalProperties: true }
 
@@ -158,7 +147,7 @@ export function registerTools(ctx, engines, operator, services = {}) {
     tool({
       name: 'ink_facts',
       description:
-        'Fact cards: conclusions we settled together, each with provenance and an invalidation condition. Edit one beats explaining again. source=user outranks anything inferred by Operator. Default scope is this conversation; workspace scope is for things other conversations must also honour. Do not use this as a scratchpad. This tool never registers a trial intent: use ink_branch open/intent for that.',
+        'Fact cards: conclusions we settled together, each with provenance and an invalidation condition. Ink normally records user decisions automatically. For an explicit correction use revise with the new claim. Source=user binds to the latest user message automatically. Never invent U-n identifiers or record your own proposal as user approval. Default scope is this conversation; workspace scope is for things other conversations must also honour. Do not use this as a scratchpad. This tool never registers a trial intent: use ink_branch open/intent for that.',
       parameters: {
         type: 'object',
         properties: {
@@ -182,6 +171,11 @@ export function registerTools(ctx, engines, operator, services = {}) {
       },
       async execute(args, exec) {
         const engine = engineFor(exec)
+        const target = args.action === 'add' ? null : engine.state.facts.get(args.id)
+        if (['add', 'revise', 'invalidate'].includes(args.action) &&
+          (args.source === 'user' || target?.source === 'user' || target?.decision?.by === 'user')) {
+          return { fact: await engine.recordUserFact(args) }
+        }
         switch (args.action) {
           case 'list':
             return { facts: engine.listFacts() }
@@ -278,7 +272,7 @@ export function registerTools(ctx, engines, operator, services = {}) {
     tool({
       name: 'ink_dispatch',
       description:
-        'Directly hand an already defined task the user assigned to you to a background Operator. For a trial that grew out of the conversation, or when the user says they will keep talking while it runs ("你先做着，我继续想"), use ink_branch even if the task is concrete: open with intent for a new branch, intent for an existing branch, and let Ink judge. Do not take that work into the foreground with ink_dispatch. The direct dispatch contract requires goal, deliverables, acceptance criteria, acceptance sample, boundary, and budget.',
+        'For an assigned task requiring immediate execution, start a background Operator and check its receipt. For bounded read-only fact checking use ink_branch action=inquiry with exact user-named materials. For an agreed exploratory trial use ink_branch open with intent. The direct dispatch contract requires goal, deliverables, acceptance criteria, acceptance sample, boundary, and budget.',
       parameters: {
         type: 'object',
         properties: {
@@ -294,7 +288,7 @@ export function registerTools(ctx, engines, operator, services = {}) {
           },
           branch: {
             type: 'string',
-            description: 'Fishbone branch label: which conversation thread this work grew out of. Reuses an open branch with the same label, otherwise forks a new one at the current turn.',
+            description: 'Branch label: which conversation thread this work grew out of. Reuses an open branch with the same label, otherwise forks a new one at the current turn.',
           },
           model: {
             type: 'string',
@@ -546,7 +540,7 @@ export function registerTools(ctx, engines, operator, services = {}) {
           conf: { type: 'string', enum: ['low', 'mid', 'high'] },
           evidence: { type: 'string', description: 'What proves it (paths, outputs, measurements).' },
         },
-        required: ['claim'],
+        required: ['claim', 'evidence'],
         additionalProperties: false,
       },
       async execute(args, exec) {
@@ -554,18 +548,9 @@ export function registerTools(ctx, engines, operator, services = {}) {
           throw new Error('MiOpIIk: 没有可用的 Ink 运行时映射')
         }
         const sessionId = String(exec.agent?.session?.id ?? '')
-        const engine = operator.engineForChild(sessionId) ?? engines.get(sessionId)
-        if (engine === undefined) throw new Error('MiOpIIk: 这个会话没有对应的 Ink 运行时')
-        const job = [...engine.state.jobs.values()].find((entry) => String(entry.childId ?? '') === sessionId)
-        const fact = await engine.addFact({
-          claim: args.claim,
-          conf: args.conf ?? 'mid',
-          source: 'operator',
-          scope: 'session',
-          provenance: [job === undefined ? 'operator' : `job:${job.id}`, args.evidence ?? '无证据说明'].filter(Boolean),
-        })
-        await engine.appendInkContext({ kind: 'fact', text: fact.claim, refs: [fact.id] })
-        return { fact }
+        const engine = operator.engineForChild(sessionId, { reporting: true })
+        if (!engine) throw new Error('只有仍在执行的 Operator 能提交报告')
+        return engine.reportFromOperator(sessionId, args)
       },
     }),
   )
@@ -573,7 +558,7 @@ export function registerTools(ctx, engines, operator, services = {}) {
     tool({
       name: 'ink_branch',
       description:
-        'The fishbone: branches anchored to the conversation. Use open or intent to hand Ink an idea worth trying; Ink judges it after the turn. This is the default when the user wants to keep discussing while a trial runs: pass intent.agreed=true and the details, then answer the user\'s next question immediately. For inquiry you may pass an existing id, or just a label: Ink reuses or opens that branch for you. Use inquiry to record a question whose answer would change current advice (not an authorization to execute), judgment when evidence changes the advice, and acknowledge once that judgment informed your reply so L3 stops repeating it. Keep the one-line branch summary current and merge its conclusion back into the conversation.',
+        'For independent read-only verification, use action=inquiry with id or label, question, decisionImpact, and materials copied exactly from the user, including non-English filenames. Ink checks scope and schedules after the turn. Do not use trial intent for verification. For a new trial use open with intent, for an existing trial use intent with id. Only pass intent.agreed=true on explicit approval. A record is not a launch receipt. Use judgment when evidence changes advice and acknowledge once it informed your reply. Keep the one-line branch summary current and merge its conclusion back into the conversation.',
       parameters: {
         type: 'object',
         properties: {
@@ -702,7 +687,12 @@ export function registerTools(ctx, engines, operator, services = {}) {
               refs: seq > 0 ? [`U-${seq}`] : [],
               materials,
             })
-            return { branch, recorded: branch !== null && branch !== undefined }
+            const observation = branch?.inquiry?.observation
+            const status = !branch ? '未登记'
+              : observation?.inspectionStarted ? '已收到启动回执'
+              : observation?.inspectionAuthorized ? '已登记，尚未收到启动回执'
+              : '只记录问题，材料未核准，未派发。请核对用户给出的原始路径，不要扩大范围。'
+            return { status, recorded: branch != null, branch }
           }
           case 'judgment': {
             if (typeof args.id !== 'string') throw new Error('judgment 需要 id')
@@ -715,7 +705,7 @@ export function registerTools(ctx, engines, operator, services = {}) {
               verdict: args.verdict,
               refs: [`U-${engine.latestUserSeq()}`],
             })
-            return { branch, recorded: branch !== null && branch !== undefined }
+            return { branch, recorded: branch != null }
           }
           case 'acknowledge': {
             if (typeof args.id !== 'string') throw new Error('acknowledge 需要 id')

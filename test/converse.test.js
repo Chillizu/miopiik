@@ -309,3 +309,22 @@ test('MIO-54：待确认结论进 pending 开环，不落事实卡；明确决�
   assert.equal(parsed.claims[0].status, 'suggestion')
   assert.equal(parsed.claims[1].status, 'decided')
 })
+
+test('正常的空整理只调用一次，语法错误才重试', async () => {
+  for (const first of ['{"claims":[],"loops":[],"closedLoops":[]}', 'invalid']) {
+    let count = 0
+    const skipped = []
+    const llm = { async *stream() {
+      count++
+      yield { type: 'text-delta', text: count === 1 ? first : '{"claims":[],"loops":[]}' }
+    } }
+    const ctx = { get: key => key === 'llm' ? llm : { currentSelection: () => ({ provider: 'p', model: 'm' }) } }
+    const result = await compileConversation({
+      ctx, config: {}, engine: null, utterances: UTT, contextText: '', facts: [], loops: [],
+      intents: [], onSkip: reason => skipped.push(reason),
+    })
+    assert.equal(result, null)
+    assert.deepEqual(skipped, [])
+    assert.equal(count, first === 'invalid' ? 2 : 1)
+  }
+})

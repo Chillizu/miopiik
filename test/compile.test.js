@@ -240,3 +240,18 @@ test('MIO-63：absorb 也保留完整原始报告，摘要不是唯一记录', a
   assert.ok(note.detail.includes(raw), '完整报告必须可回查（不按 20k 截断）')
   assert.match(note.detail, /state: done（完成）/)
 })
+
+test('只读核验保留独立报告摘录，不用编译摘要把彼此独立的观察拼成一个键位', () => {
+  const output = JSON.stringify({ kind: 'preview', claim: '需调整', judgment: {
+    evidence: '短按月亮键静音', change: '改说明', unknown: '键位未指明',
+  } })
+  const compile = report => parseCompileOutput(output, {
+    job: { id: 'J-1', branchId: 'B-1' }, inquiry: { revision: 1 }, report,
+  }).judgment
+  const judgment = compile('出处第1行\n摘录：短按静音十分钟。\n- 摘录：月亮键只改变灯光。')
+  assert.equal(judgment.evidence, '报告摘录 ["短按静音十分钟。","月亮键只改变灯光。"]')
+  assert.equal(judgment.unknown, '键位未指明')
+  assert.deepEqual(judgment.refs, ['J-1'])
+  assert.equal(compile('报告内提到摘录：此处无独立摘录').evidence, '短按月亮键静音')
+  assert.doesNotMatch(compile('摘录：' + '待确认'.repeat(90)).evidence, /待确认/)
+})
